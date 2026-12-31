@@ -1,0 +1,839 @@
+#include "PluginEditor.h"
+
+namespace
+{
+const juce::Colour caseColour { 0xff1b1c1f }, panelColour { 0xff26282c }, lineColour { 0xff3c3f45 }, inkColour { 0xffe9e4d6 }, dimColour { 0xffa19d92 };
+constexpr int headerHeight = 48, rowHeight = 76, footerHeight = 70;
+constexpr int columnTitle = 24, labelHeight = 14, knobHeight = 56, menuHeight = 32, triggerHeight = 62, editHeight = 28, soundBarHeight = 38;
+
+juce::Font font (float size, bool bold = false) { return juce::Font (juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain)); }
+
+// Shows its value underneath, or only in the tooltip and beside the knob while dragging.
+class Knob : public juce::Slider
+{
+public:
+    Knob (const ParamDef& d, bool valueBelow) : Slider (RotaryHorizontalVerticalDrag, NoTextBox), name (d.name), tip (d.tip)
+    {
+        if (! valueBelow) return;
+        setColour (textBoxTextColourId, inkColour);
+        setColour (textBoxOutlineColourId, juce::Colours::transparentBlack);
+        setTextBoxStyle (TextBoxBelow, false, 76, 14);
+    }
+    juce::String getTooltip() override { return name + ": " + getTextFromValue (getValue()) + (tip.isEmpty() ? juce::String() : "\n" + tip); }
+    void parentHierarchyChanged() override
+    {
+        Slider::parentHierarchyChanged();
+        if (getTextBoxPosition() != NoTextBox) return;
+        if (auto* editor = findParentComponentOfClass<juce::AudioProcessorEditor>()) setPopupDisplayEnabled (true, false, editor);
+    }
+private:
+    const juce::String name, tip;
+};
+
+// One parameter: a knob, switch or menu, whichever suits it.
+class Control : public juce::Component
+{
+public:
+    Control (juce::AudioProcessorValueTreeState& s, const ParamDef& d, juce::Colour accent, bool showLabel = true, bool showValue = false) : weight (d.kind == ParamDef::choice ? 1.45f : 1.0f)
+    {
+        auto& parameter = *s.getParameter (d.id);
+        if (d.kind != ParamDef::toggle && showLabel)
+        {
+            label.setText (d.label, juce::dontSendNotification);
+            label.setJustificationType (juce::Justification::centred);
+            label.setFont (font (12.0f));
+            label.setColour (juce::Label::textColourId, dimColour);
+            label.setMinimumHorizontalScale (0.8f);
+            label.setInterceptsMouseClicks (false, false);
+            addAndMakeVisible (label);
+        }
+        if (d.kind == ParamDef::toggle)
+        {
+            auto b = std::make_unique<juce::TextButton> (d.label);
+            b->setClickingTogglesState (true);
+            b->setColour (juce::TextButton::buttonOnColourId, accent);
+            buttonAttachment = std::make_unique<juce::ButtonParameterAttachment> (parameter, *b);
+            b->setTooltip (d.tip);
+            widget = std::move (b);
+        }
+        else if (d.kind == ParamDef::choice)
+        {
+            auto b = std::make_unique<juce::ComboBox>();
+            b->addItemList (d.choices, 1);
+            b->setTooltip (d.tip);
+            boxAttachment = std::make_unique<juce::ComboBoxParameterAttachment> (parameter, *b);
+            widget = std::move (b);
+        }
+        else
+        {
+            auto k = std::make_unique<Knob> (d, showValue);
+            k->setColour (juce::Slider::rotarySliderFillColourId, accent);
+            sliderAttachment = std::make_unique<juce::SliderParameterAttachment> (parameter, *k);
+            k->setDoubleClickReturnValue (true, d.initial);
+            widget = std::move (k);
+        }
+        widget->setTitle (d.name);
+        addAndMakeVisible (*widget);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        if (buttonAttachment != nullptr) { widget->setBounds (r.withSizeKeepingCentre (getWidth() - 6, 26)); return; }
+        if (label.isVisible()) label.setBounds (r.removeFromTop (labelHeight));
+        widget->setBounds (boxAttachment != nullptr ? r.withSizeKeepingCentre (getWidth() - 6, 26) : r);
+    }
+
+    const float weight;
+
+private:
+    juce::Label label;
+    std::unique_ptr<juce::Component> widget;            // outlives the attachments below
+    std::unique_ptr<juce::SliderParameterAttachment> sliderAttachment;
+    std::unique_ptr<juce::ButtonParameterAttachment> buttonAttachment;
+    std::unique_ptr<juce::ComboBoxParameterAttachment> boxAttachment;
+};
+
+// A titled strip of controls.
+class Panel : public juce::Component
+{
+public:
+    Panel (PsrProcessor& p, const PanelSpec& spec) : title (spec.title), accent (spec.colour)
+    {
+        for (auto& id : spec.ids)
+        {
+            const int index = p.instrument->indexOf (id);
+            jassert (index >= 0);
+            auto* c = controls.add (new Control (p.state, p.instrument->params[(size_t) index], accent));
+            addAndMakeVisible (c);
+            weight += c->weight;
+        }
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (panelColour);
+        g.fillRoundedRectangle (getLocalBounds().toFloat().reduced (2.0f), 5.0f);
+        g.setColour (accent);
+        g.setFont (font (12.0f, true));
+        g.drawText (title, 10, 4, getWidth() - 20, 15, juce::Justification::left);
+    }
+
+    void resized() override
+    {
+        const auto area = getLocalBounds().reduced (6, 4).withTrimmedTop (14).toFloat();
+        float x = area.getX();
+        for (auto* c : controls)
+        {
+            const float w = area.getWidth() * c->weight / weight;
+            c->setBounds (juce::Rectangle<float> (x, area.getY(), w, area.getHeight()).toNearestInt());
+            x += w;
+        }
+    }
+
+    float weight = 0.0f;
+
+private:
+    juce::String title;
+    juce::Colour accent;
+    juce::OwnedArray<Control> controls;
+};
+
+// One pad of the designer: number and note, with the name of the sound it holds.
+class PadButton : public juce::Button
+{
+public:
+    explicit PadButton (juce::Colour c) : Button ({}), accent (c) { setTriggeredOnMouseDown (true); }
+    void show (const juce::String& newTop, const juce::String& newName, bool selected)
+    {
+        setToggleState (selected, juce::dontSendNotification);
+        if (newTop == top && newName == name) return;
+        top = newTop;
+        name = newName;
+        setTitle (top + ", " + name);
+        repaint();
+    }
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        auto c = getToggleState() ? accent : juce::Colour (0xff4a4d54);
+        if (down) c = c.darker (0.25f); else if (over) c = c.brighter (0.12f);
+        auto r = getLocalBounds().reduced (3);
+        g.setColour (c);
+        g.fillRoundedRectangle (r.toFloat(), 5.0f);
+        if (hasKeyboardFocus (false)) { g.setColour (inkColour); g.drawRoundedRectangle (r.toFloat(), 5.0f, 1.5f); }
+        r.reduce (5, 4);
+        g.setColour (getToggleState() ? caseColour : dimColour);
+        g.setFont (font (11.0f));
+        g.drawText (top, r.removeFromTop (13), juce::Justification::left);
+        g.setColour (getToggleState() ? caseColour : inkColour);
+        g.setFont (font (13.0f, true));
+        g.drawFittedText (name, r, juce::Justification::centredLeft, 2, 0.85f);
+    }
+private:
+    juce::Colour accent;
+    juce::String top, name;
+};
+
+// The stacks' rows, shared by all columns so they line up. A label that several columns have in
+// common goes in the key at the left; a control keeps its own only where it differs.
+struct StackRows
+{
+    struct Row { juce::String key; int height = menuHeight; };
+    std::vector<Row> rows;
+    bool hasKey = false;
+
+    static juce::String labelOf (const Instrument& instrument, const juce::String& id)
+    {
+        if (id == "decay") return "Decay";
+        const int index = instrument.indexOf (id);
+        return index < 0 || instrument.params[(size_t) index].kind == ParamDef::toggle ? juce::String() : instrument.params[(size_t) index].label;
+    }
+
+    explicit StackRows (const Instrument& instrument)
+    {
+        size_t count = 0;
+        for (auto& c : instrument.columns) count = juce::jmax (count, (size_t) c.main.size());
+        rows.resize (count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            juce::StringArray labels;
+            for (auto& c : instrument.columns) if (const auto l = labelOf (instrument, c.main[(int) i]); l.isNotEmpty()) labels.add (l);
+            int best = 1;
+            for (auto& l : labels)
+            {
+                int same = 0;
+                for (auto& other : labels) same += other == l;
+                if (same > best) { best = same; rows[i].key = l; }
+            }
+        }
+        hasKey = std::count_if (rows.begin(), rows.end(), [] (auto& row) { return row.key.isNotEmpty(); }) >= 2;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (! hasKey) rows[i].key = {};
+            int body = menuHeight, extra = 0;
+            for (auto& c : instrument.columns)
+            {
+                const auto id = c.main[(int) i];
+                const int index = instrument.indexOf (id);
+                if (id == "decay" || (index >= 0 && instrument.params[(size_t) index].kind != ParamDef::choice && instrument.params[(size_t) index].kind != ParamDef::toggle)) body = knobHeight;
+                if (needsLabel (instrument, id, i)) extra = labelHeight;
+            }
+            rows[i].height = body + extra;
+        }
+    }
+    bool needsLabel (const Instrument& instrument, const juce::String& id, size_t row) const
+    {
+        const auto l = labelOf (instrument, id);
+        return l.isNotEmpty() && l != rows[row].key;
+    }
+};
+
+class KeyColumn : public juce::Component
+{
+public:
+    static constexpr int width = 62;
+    explicit KeyColumn (const StackRows& r) : stack (r) { setInterceptsMouseClicks (false, false); }
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (dimColour);
+        g.setFont (font (13.0f, true));
+        int y = columnTitle;
+        for (auto& row : stack.rows)
+        {
+            // level with the knobs, which sit at the bottom of a taller row
+            const int body = row.height >= knobHeight ? knobHeight : menuHeight;
+            g.drawText (row.key, 0, y + row.height - body, width - 8, body == knobHeight ? knobHeight - 16 : body, juce::Justification::centredRight);
+            y += row.height;
+        }
+    }
+private:
+    const StackRows stack;
+};
+
+// One drum, pad, operator or section: its main controls in a stack, trigger pads, and Edit for the rest.
+class Column : public juce::Component
+{
+public:
+    struct Actions { std::function<void()> touch, edit; };
+
+    Column (PsrProcessor& p, int index, const StackRows& rows, Actions a)
+        : psr (p), spec (p.instrument->columns[(size_t) index]), pad (index < p.instrument->pads ? index : -1), stack (rows), hasTriggers (p.instrument->isDrums), actions (std::move (a))
+    {
+        for (int i = 0; i < spec.main.size(); ++i)
+            cells.push_back (spec.main[i].isEmpty() || spec.main[i] == "decay" ? nullptr : make (spec.main[i], stack.needsLabel (*p.instrument, spec.main[i], (size_t) i)
+                                                                                                        && ! StackRows::labelOf (*p.instrument, spec.main[i]).equalsIgnoreCase (spec.title)));
+        for (auto& [name, note] : spec.pads)
+        {
+            auto* b = triggers.add (new juce::TextButton (name));
+            b->setTitle (spec.title + " " + name);
+            b->setColour (juce::TextButton::buttonColourId, inkColour);
+            b->setColour (juce::TextButton::textColourOffId, caseColour);
+            b->setTriggeredOnMouseDown (true);
+            b->onClick = [&keyboard = p.keyboard, n = note] { keyboard.noteOn (10, n, 0.9f); keyboard.noteOff (10, n, 0.0f); };
+        }
+        if (pad >= 0)
+        {
+            padButton = new PadButton (p.instrument->accent);
+            padButton->onClick = [this] { actions.touch(); psr.playPad (pad); };
+            triggers.add (padButton);
+        }
+        for (auto* b : triggers) addAndMakeVisible (b);
+        if (! spec.advanced.empty())
+        {
+            edit.setTitle ("Edit " + spec.title);
+            edit.setTooltip ("Show or hide the envelope, effects and other advanced controls");
+            edit.setColour (juce::TextButton::buttonOnColourId, p.instrument->accent);
+            edit.onClick = [this] { actions.edit(); };
+            addAndMakeVisible (edit);
+        }
+        if (pad >= 0) addMouseListener (this, true);
+        refresh (false, false);
+    }
+
+    static int heightFor (const Instrument& instrument, const StackRows& stack)
+    {
+        int h = columnTitle + editHeight + 4 + (instrument.isDrums ? triggerHeight : 0);
+        for (auto& row : stack.rows) h += row.height;
+        return h;
+    }
+
+    void refresh (bool isSelected, bool isEditing)
+    {
+        if (pad >= 0)
+        {
+            if (const juce::String id = psr.padDecayId (pad); id != decayId)
+            {
+                decayId = id;
+                cells[(size_t) spec.main.indexOf ("decay")] = make (Instrument::padPrefix (pad) + id, false);
+                resized();
+            }
+            padButton->show (juce::MidiMessage::getMidiNoteName (juce::roundToInt (psr.padValue (pad, "note")), true, true, 3), psr.soundName (pad), isSelected);
+        }
+        edit.setToggleState (isEditing, juce::dontSendNotification);
+        if (selected != isSelected) { selected = isSelected; repaint(); }
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override { if (pad >= 0 && e.eventComponent != &edit) actions.touch(); }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat().reduced (2.0f);
+        const auto accent = psr.instrument->accent;
+        const auto title = r.withHeight ((float) columnTitle - 4.0f);
+        g.setColour (panelColour);
+        g.fillRoundedRectangle (r, 5.0f);
+        g.setColour (selected ? accent : juce::Colour (0xff4a4d54));
+        g.fillRoundedRectangle (title, 5.0f);
+        if (selected) g.drawRoundedRectangle (r, 5.0f, 1.5f);
+        g.setColour (selected ? caseColour : inkColour);
+        g.setFont (font (13.0f, true));
+        g.drawText (spec.title, title, juce::Justification::centred);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (5, 0).withTrimmedTop (columnTitle).withTrimmedBottom (4);
+        edit.setBounds (r.removeFromBottom (editHeight).reduced (0, 2));
+        if (hasTriggers)
+        {
+            const auto area = r.removeFromBottom (triggerHeight).reduced (0, 1);
+            for (int i = 0; i < triggers.size(); ++i)
+                triggers[i]->setBounds (juce::Rectangle<int>::leftTopRightBottom (area.getX(), area.getY() + i * area.getHeight() / triggers.size(), area.getRight(), area.getY() + (i + 1) * area.getHeight() / triggers.size()));
+        }
+        const int width = juce::jmin (r.getWidth(), 120);
+        for (size_t i = 0; i < stack.rows.size(); ++i)
+        {
+            auto cell = r.removeFromTop (stack.rows[i].height);
+            if (i >= cells.size() || cells[i] == nullptr) continue;
+            if (! stack.needsLabel (*psr.instrument, spec.main[(int) i], i) && stack.rows[i].height > knobHeight) cell.removeFromTop (labelHeight);
+            cells[i]->setBounds (cell.withSizeKeepingCentre (width, cell.getHeight()).withTrimmedBottom (2));
+        }
+    }
+
+private:
+    std::unique_ptr<Control> make (const juce::String& id, bool showLabel)
+    {
+        const int index = psr.instrument->indexOf (id);
+        jassert (index >= 0);
+        auto c = std::make_unique<Control> (psr.state, psr.instrument->params[(size_t) index], psr.instrument->accent, showLabel, true);
+        addAndMakeVisible (*c);
+        return c;
+    }
+
+    PsrProcessor& psr;
+    const ColumnSpec& spec;
+    const int pad;                              // -1 unless this is one of a kit's pads
+    const StackRows stack;
+    const bool hasTriggers;
+    Actions actions;
+    std::vector<std::unique_ptr<Control>> cells;
+    juce::OwnedArray<juce::Button> triggers;
+    PadButton* padButton = nullptr;
+    juce::TextButton edit { "Edit" };
+    juce::String decayId;
+    bool selected = false;
+};
+} // namespace
+
+PanelLook::PanelLook()
+{
+    setColour (juce::BubbleComponent::backgroundColourId, juce::Colour (0xfff0ead8));
+    setColour (juce::BubbleComponent::outlineColourId, lineColour);
+    setColour (juce::ComboBox::backgroundColourId, caseColour);
+    setColour (juce::ComboBox::outlineColourId, lineColour);
+    setColour (juce::ComboBox::textColourId, inkColour);
+    setColour (juce::PopupMenu::backgroundColourId, panelColour);
+    setColour (juce::PopupMenu::textColourId, inkColour);
+    setColour (juce::TextButton::textColourOffId, inkColour);
+    setColour (juce::TextButton::buttonColourId, juce::Colour (0xff4a4d54));
+    setColour (juce::TooltipWindow::backgroundColourId, juce::Colour (0xfff0ead8));
+    setColour (juce::TooltipWindow::textColourId, caseColour);
+}
+
+void PanelLook::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos, float start, float end, juce::Slider& s)
+{
+    const auto area = juce::Rectangle<int> (x, y, w, h).toFloat().reduced (3.0f);
+    const float radius = juce::jmin (area.getWidth(), area.getHeight()) * 0.5f;
+    const auto centre = area.getCentre();
+    const float angle = start + pos * (end - start);
+    const float zero = s.getMinimum() < 0.0 && s.getMaximum() == -s.getMinimum() ? (start + end) * 0.5f : start;
+    const juce::PathStrokeType stroke (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+
+    juce::Path track, value;
+    track.addCentredArc (centre.x, centre.y, radius - 2, radius - 2, 0, start, end, true);
+    value.addCentredArc (centre.x, centre.y, radius - 2, radius - 2, 0, juce::jmin (zero, angle), juce::jmax (zero, angle), true);
+    g.setColour (lineColour);
+    g.strokePath (track, stroke);
+    g.setColour (s.findColour (juce::Slider::rotarySliderFillColourId));
+    g.strokePath (value, stroke);
+
+    g.setColour (juce::Colour (0xff4a4d54));
+    g.fillEllipse (juce::Rectangle<float> (radius * 1.3f, radius * 1.3f).withCentre (centre));
+    g.setColour (inkColour);
+    g.drawLine ({ centre.getPointOnCircumference (radius * 0.2f, angle), centre.getPointOnCircumference (radius * 0.6f, angle) }, 2.0f);
+}
+
+void PanelLook::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down)
+{
+    auto c = b.findColour (b.getToggleState() ? juce::TextButton::buttonOnColourId : juce::TextButton::buttonColourId);
+    if (down) c = c.darker (0.25f); else if (over) c = c.brighter (0.12f);
+    const auto r = b.getLocalBounds().toFloat().reduced (1.0f);
+    g.setColour (c.withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.4f));
+    g.fillRoundedRectangle (r, 4.0f);
+    if (b.hasKeyboardFocus (false)) { g.setColour (inkColour); g.drawRoundedRectangle (r, 4.0f, 1.5f); }
+}
+
+void PanelLook::drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool)
+{
+    g.setColour ((b.getToggleState() ? caseColour : b.findColour (juce::TextButton::textColourOffId)).withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.4f));
+    g.setFont (font (13.0f, b.getToggleState()));
+    g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (3, 0), juce::Justification::centred, 1, 0.8f);
+}
+
+juce::Font PanelLook::getComboBoxFont (juce::ComboBox&) { return font (13.0f); }
+
+void PanelLook::positionComboBoxText (juce::ComboBox& box, juce::Label& text)
+{
+    const bool narrow = box.getWidth() < 64;                    // no room for the arrow as well
+    text.setBorderSize (narrow ? juce::BorderSize<int> (1, 2, 1, 2) : juce::BorderSize<int> (1, 5, 1, 5));
+    text.setBounds (2, 1, box.getWidth() - (narrow ? 4 : 18), box.getHeight() - 2);
+    text.setFont (getComboBoxFont (box));
+}
+
+void PanelLook::drawComboBox (juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box)
+{
+    const auto r = juce::Rectangle<int> (w, h).toFloat().reduced (0.5f);
+    g.setColour (caseColour);
+    g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (box.hasKeyboardFocus (true) ? inkColour : lineColour);
+    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    if (w < 64) return;
+    juce::Path arrow;
+    const float x = (float) w - 11.0f, y = (float) h * 0.5f;
+    arrow.addTriangle (x - 4, y - 2, x + 4, y - 2, x, y + 3);
+    g.setColour (dimColour);
+    g.fillPath (arrow);
+}
+
+void PsrEditor::Content::paint (juce::Graphics& g)
+{
+    g.fillAll (caseColour);
+    g.setColour (accent);
+    g.setFont (font (22.0f, true));
+    g.drawText (title, 14, 6, 230, 34, juce::Justification::left);
+    if (getWidth() < 1000) return;
+    g.setColour (dimColour);
+    g.setFont (font (13.0f));
+    g.drawText (subtitle, 240, 8, 260, 34, juce::Justification::left);
+}
+
+PsrEditor::PsrEditor (PsrProcessor& p)
+    : AudioProcessorEditor (p), psr (p), contentWidth (p.instrument->pads > 0 ? 1240 : p.instrument->columns.size() > 6 ? 860 : 720), keys (p.keyboard, juce::MidiKeyboardComponent::horizontalKeyboard)
+{
+    setLookAndFeel (&look);
+    const auto& instrument = *p.instrument;
+    content.title = instrument.name;
+    content.subtitle = instrument.subtitle;
+    content.accent = instrument.accent;
+    addAndMakeVisible (content);
+
+    auto bar = juce::Rectangle<int> (contentWidth > 1000 ? 510 : 235, 10, contentWidth - (contentWidth > 1000 ? 520 : 245), 30);
+    const bool kit = instrument.pads > 0;
+    if (kit) { init.setButtonText ("New Kit"); save.setButtonText ("Save Kit..."); }
+    init.setBounds (bar.removeFromRight (kit ? 85 : 60).reduced (2, 0));
+    save.setBounds (bar.removeFromRight (kit ? 95 : 80).reduced (2, 0));
+    next.setBounds (bar.removeFromRight (34).reduced (2, 0));
+    previous.setBounds (bar.removeFromLeft (34).reduced (2, 0));
+    patch.setBounds (bar.reduced (2, 0));
+    previous.setTitle ("Previous patch");
+    next.setTitle ("Next patch");
+    patch.setTooltip ("Choose a factory patch or one of your own");
+    init.setTooltip (kit ? "Start an empty kit, then add instruments to it" : "Start a new patch from plain settings");
+    patch.onClick = [this] { showPatchMenu(); };
+    previous.onClick = [this] { stepPatch (-1); };
+    next.onClick = [this] { stepPatch (1); };
+    save.onClick = [this] { savePatch(); };
+    init.onClick = [this]
+    {
+        if (psr.instrument->pads > 0) { newKit(); return; }
+        Patch plain { "Init", {} };
+        for (auto& d : psr.instrument->params) plain.values.push_back (d.initial);
+        psr.loadPatch (plain);
+    };
+    for (auto* b : { &previous, &patch, &next, &save, &init }) content.addAndMakeVisible (b);
+
+    const StackRows stack (instrument);
+    const int count = (int) instrument.columns.size();
+    columnsHeight = Column::heightFor (instrument, stack);
+    if (stack.hasKey)
+    {
+        key = std::make_unique<KeyColumn> (stack);
+        content.addAndMakeVisible (*key);
+        key->setBounds (8, headerHeight, KeyColumn::width, columnsHeight);
+    }
+    for (int i = 0; i < count; ++i)
+    {
+        auto* column = columns.add (new Column (p, i, stack, { [this, i] { select (i); }, [this, i] { toggleEdit (i); } }));
+        content.addAndMakeVisible (column);
+    }
+    layoutColumns();
+    if (instrument.pads > 0) addSoundBar();
+    if (! instrument.isDrums)
+    {
+        keys.setAvailableRange (36, 96);
+        keys.setKeyWidth ((float) (contentWidth - 20) / 36.0f);     // 36 white keys
+        content.addAndMakeVisible (keys);
+    }
+
+    setResizable (true, true);
+    rebuildAdvanced();
+    timerCallback();
+    startTimerHz (8);
+}
+
+PsrEditor::~PsrEditor() { setLookAndFeel (nullptr); }
+
+// Side by side, leaving out pads that aren't in the kit.
+void PsrEditor::layoutColumns()
+{
+    const int pads = psr.instrument->pads, left = 8 + (key != nullptr ? KeyColumn::width : 0), across = contentWidth - 8 - left;
+    int count = 0, at = 0;
+    for (int i = 0; i < columns.size(); ++i) count += i >= pads || psr.inKit (i);
+    const float width = juce::jmin ((float) across / (float) count, pads > 0 ? 96.0f : (float) across);
+    for (int i = 0; i < columns.size(); ++i)
+    {
+        columns[i]->setVisible (i >= pads || psr.inKit (i));
+        if (! columns[i]->isVisible()) continue;
+        const int x = left + juce::roundToInt ((float) at++ * width);
+        columns[i]->setBounds (x, headerHeight, left + juce::roundToInt ((float) at * width) - x, columnsHeight);
+    }
+}
+
+void PsrEditor::resized()
+{
+    const float scale = (float) getWidth() / (float) contentWidth;
+    content.setTransform (juce::AffineTransform::scale (scale));
+    if (! fitting) zoom = scale;
+}
+
+// Sizes the window to what is open, at the user's zoom or whatever smaller one the screen allows.
+void PsrEditor::fitWindow()
+{
+    const juce::ScopedValueSetter<bool> guard (fitting, true);
+    const int height = content.getHeight();
+    float scale = zoom;
+    if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+        scale = juce::jlimit (0.5f, scale, (float) (display->userBounds.getHeight() - 120) / (float) height);
+    getConstrainer()->setFixedAspectRatio ((double) contentWidth / height);
+    getConstrainer()->setSizeLimits (contentWidth / 2, height / 2, contentWidth * 2, height * 2);
+    setSize (juce::roundToInt ((float) contentWidth * scale), juce::roundToInt ((float) height * scale));
+    resized();
+}
+
+void PsrEditor::timerCallback()
+{
+    patch.setButtonText (psr.patchName() + (psr.patchEdited() ? " (edited)" : ""));
+    const bool kit = psr.instrument->pads > 0;
+    if (kit && psr.padsInKit() != shownPads)                    // added, removed, or another kit loaded
+    {
+        shownPads = psr.padsInKit();
+        const int pads = psr.instrument->pads, from = juce::jlimit (0, pads - 1, psr.selected);
+        for (int d = 0; d < pads && ! psr.inKit (psr.selected); ++d)
+            for (int pad : { from - d, from + d }) if (psr.inKit (pad)) { psr.selected = pad; break; }
+        if (shownPads == 0) psr.editing = false;
+        layoutColumns();
+        rebuildAdvanced();
+        emptyKit.setVisible (shownPads == 0);
+        for (juce::Component* c : { (juce::Component*) &soundTitle, (juce::Component*) &previousSound, (juce::Component*) &sound, (juce::Component*) &nextSound, (juce::Component*) &play,
+                                    (juce::Component*) &saveSoundButton, (juce::Component*) &copy, (juce::Component*) &remove }) c->setEnabled (shownPads != 0);
+        paste.setEnabled (shownPads != 0 && ! clipboard.values.empty());
+        add.setEnabled (shownPads != (1 << pads) - 1);
+    }
+    if (kit && psr.editing && juce::roundToInt (psr.padValue (psr.selected, "engine")) != shownEngine) rebuildAdvanced();
+    for (int i = 0; i < columns.size(); ++i)
+        static_cast<Column*> (columns[i])->refresh (i == psr.selected && (kit || psr.editing), i == psr.selected && psr.editing);
+    if (! kit) return;
+    if (shownPads == 0) { soundTitle.setText ("Empty kit", juce::dontSendNotification); sound.setButtonText ({}); return; }
+    soundTitle.setText ("Pad " + juce::String (psr.selected + 1) + " sound", juce::dontSendNotification);
+    sound.setButtonText (psr.soundName (psr.selected) + (psr.soundEdited (psr.selected) ? " (edited)" : ""));
+}
+
+void PsrEditor::select (int column)
+{
+    if (column == psr.selected) return;
+    psr.selected = column;
+    if (psr.editing) rebuildAdvanced();
+    timerCallback();
+}
+
+void PsrEditor::toggleEdit (int column)
+{
+    psr.editing = ! (psr.editing && psr.selected == column);
+    psr.selected = column;
+    rebuildAdvanced();
+    timerCallback();
+}
+
+// Shows the selected column's advanced rows, or none, and lays out what sits below them.
+void PsrEditor::rebuildAdvanced()
+{
+    const auto& instrument = *psr.instrument;
+    panels.clear();
+    int y = headerHeight + columnsHeight + (instrument.pads > 0 ? soundBarHeight : 0);
+    if (psr.editing)
+    {
+        shownEngine = instrument.pads > 0 ? juce::roundToInt (psr.padValue (psr.selected, "engine")) : -1;
+        for (auto& row : instrument.columns[(size_t) psr.selected].advanced)
+        {
+            std::vector<Panel*> strip;
+            float total = 0.0f;
+            for (auto& spec : row)
+            {
+                if (spec.engine >= 0 && spec.engine != shownEngine) continue;
+                auto* panel = new Panel (psr, spec);
+                panels.add (panel);
+                content.addAndMakeVisible (panel);
+                strip.push_back (panel);
+                total += panel->weight;
+            }
+            const float unit = juce::jmin (100.0f, (float) (contentWidth - 16) / total);        // a short row needn't fill the width
+            float x = 8.0f;
+            for (auto* panel : strip)
+            {
+                panel->setBounds (juce::Rectangle<float> (x, (float) y, unit * panel->weight, (float) rowHeight).toNearestInt());
+                x += unit * panel->weight;
+            }
+            y += rowHeight;
+        }
+    }
+    if (! instrument.isDrums)
+    {
+        keys.setBounds (10, y + 4, contentWidth - 20, footerHeight - 8);
+        y += footerHeight - 6;
+    }
+    content.setSize (contentWidth, y + 6);
+    fitWindow();
+}
+
+void PsrEditor::addSoundBar()
+{
+    soundBarTop = headerHeight + columnsHeight;
+    auto bar = juce::Rectangle<int> (12, soundBarTop + 3, contentWidth - 24, 30);
+    soundTitle.setFont (font (14.0f, true));
+    soundTitle.setColour (juce::Label::textColourId, inkColour);
+    soundTitle.setBounds (bar.removeFromLeft (110));
+    previousSound.setBounds (bar.removeFromLeft (34).reduced (2, 0));
+    sound.setBounds (bar.removeFromLeft (300).reduced (2, 0));
+    nextSound.setBounds (bar.removeFromLeft (34).reduced (2, 0));
+    bar.removeFromLeft (10);
+    play.setBounds (bar.removeFromLeft (70).reduced (2, 0));
+    saveSoundButton.setBounds (bar.removeFromLeft (120).reduced (2, 0));
+    copy.setBounds (bar.removeFromLeft (70).reduced (2, 0));
+    paste.setBounds (bar.removeFromLeft (70).reduced (2, 0));
+    previousSound.setTitle ("Previous sound");
+    nextSound.setTitle ("Next sound");
+    play.setTriggeredOnMouseDown (true);
+    add.setBounds (bar.removeFromRight (150).reduced (2, 0));
+    remove.setBounds (bar.removeFromRight (90).reduced (2, 0));
+    add.setTooltip ("Add an instrument to the kit. There is room for 16");
+    remove.setTooltip ("Take the selected instrument out of the kit. Add Instrument can put it back");
+    add.onClick = [this] { showAddMenu(); };
+    remove.onClick = [this] { psr.removePad (psr.selected); timerCallback(); };
+    emptyKit.setText ("This kit is empty. Use Add Instrument to build it.", juce::dontSendNotification);
+    emptyKit.setFont (font (16.0f));
+    emptyKit.setColour (juce::Label::textColourId, dimColour);
+    emptyKit.setJustificationType (juce::Justification::centred);
+    emptyKit.setInterceptsMouseClicks (false, false);
+    emptyKit.setBounds (0, headerHeight, contentWidth, columnsHeight);
+    content.addChildComponent (emptyKit);
+    sound.setTooltip ("Choose a sound for this pad. Its note, choke group and pan stay as they are");
+    saveSoundButton.setTooltip ("Save this pad's sound on its own, to use on any pad in any kit");
+    copy.setTooltip ("Copy this pad's sound");
+    paste.setTooltip ("Replace this pad's sound with the copied one");
+    paste.setEnabled (false);
+
+    sound.onClick = [this] { showSoundMenu(); };
+    previousSound.onClick = [this] { stepSound (-1); };
+    nextSound.onClick = [this] { stepSound (1); };
+    play.onClick = [this] { psr.playPad (psr.selected); };
+    saveSoundButton.onClick = [this] { saveSound(); };
+    copy.onClick = [this] { clipboard = psr.soundOn (psr.selected); paste.setEnabled (true); };
+    paste.onClick = [this] { psr.loadSound (psr.selected, clipboard); psr.playPad (psr.selected); timerCallback(); };
+    content.addAndMakeVisible (soundTitle);
+    for (auto* b : { &previousSound, &sound, &nextSound, &play, &saveSoundButton, &copy, &paste, &add, &remove }) content.addAndMakeVisible (b);
+}
+
+juce::Array<juce::File> PsrEditor::userPatches() const
+{
+    auto files = psr.patchFolder().findChildFiles (juce::File::findFiles, false, juce::String ("*") + PsrProcessor::patchExtension);
+    files.sort();
+    return files;
+}
+
+juce::Array<juce::File> PsrEditor::userSounds() const
+{
+    auto files = psr.soundFolder().findChildFiles (juce::File::findFiles, false, juce::String ("*") + PsrProcessor::soundExtension);
+    files.sort();
+    return files;
+}
+
+void PsrEditor::showSoundMenu()
+{
+    juce::PopupMenu menu;
+    listSounds (menu, psr.soundName (psr.selected), [this] (const Sound& s) { psr.loadSound (psr.selected, s); psr.playPad (psr.selected); timerCallback(); });
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (sound).withDeletionCheck (*this));
+}
+
+void PsrEditor::showAddMenu()
+{
+    juce::PopupMenu menu;
+    const auto added = [this] (int pad) { if (pad < 0) return; psr.selected = pad; psr.playPad (pad); timerCallback(); };
+    if (const int pad = psr.removedPad(); pad >= 0)
+        menu.addItem ("Put back " + psr.soundName (pad), [this, added] { added (psr.restorePad()); });
+    listSounds (menu, {}, [this, added] (const Sound& s) { added (psr.addPad (s)); });
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (add).withDeletionCheck (*this));
+}
+
+void PsrEditor::newKit()
+{
+    const auto start = [this] { psr.newKit(); timerCallback(); };
+    if (! psr.patchEdited()) { start(); return; }
+    question = juce::AlertWindow::showScopedAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon).withTitle ("New kit")
+        .withMessage ("Changes to \"" + psr.patchName() + "\" haven't been saved. Start a new kit anyway?").withButton ("New Kit", 1).withButton ("Cancel", 0).withAssociatedComponent (this),
+        [start] (int result) { if (result == 1) start(); });        // closing the editor withdraws the question
+}
+
+void PsrEditor::listSounds (juce::PopupMenu& menu, const juce::String& current, std::function<void (const Sound&)> use)
+{
+    juce::String category;
+    int inColumn = 0;
+    for (auto& s : psr.instrument->sounds)
+    {
+        if (s.category != category)
+        {
+            if (inColumn > 14) { menu.addColumnBreak(); inColumn = 0; }
+            menu.addSectionHeader (s.category);
+            category = s.category;
+        }
+        menu.addItem (s.name, true, s.name == current, [&s, use] { use (s); });
+        ++inColumn;
+    }
+    menu.addColumnBreak();
+    menu.addSectionHeader ("My sounds");
+    const auto files = userSounds();
+    for (auto& file : files) menu.addItem (file.getFileNameWithoutExtension(), true, file.getFileNameWithoutExtension() == current, [this, file, use] { if (const auto s = psr.readSound (file)) use (*s); });
+    if (files.isEmpty()) menu.addItem ("None yet: use Save Sound", false, false, [] {});
+    menu.addSeparator();
+    menu.addItem ("Show sound folder", [this] { psr.soundFolder().createDirectory(); psr.soundFolder().revealToUser(); });
+}
+
+void PsrEditor::stepSound (int delta)
+{
+    const auto& factory = psr.instrument->sounds;
+    const auto files = userSounds();
+    const int own = (int) factory.size(), total = own + files.size();
+    int index = -1;
+    for (int i = 0; i < total && index < 0; ++i)
+        if ((i < own ? factory[(size_t) i].name : files[i - own].getFileNameWithoutExtension()) == psr.soundName (psr.selected)) index = i;
+    index = index < 0 ? 0 : (index + delta + total) % total;
+    if (index < own) psr.loadSound (psr.selected, factory[(size_t) index]);
+    else             psr.loadSound (psr.selected, files[index - own]);
+    psr.playPad (psr.selected);
+    timerCallback();
+}
+
+void PsrEditor::saveSound()
+{
+    const int pad = psr.selected;
+    askWhereToSave ("Save sound", psr.soundFolder().getChildFile (juce::File::createLegalFileName (psr.soundName (pad))), PsrProcessor::soundExtension,
+                    [this, pad] (const juce::File& file) { return psr.saveSound (pad, file); });
+}
+
+void PsrEditor::showPatchMenu()
+{
+    juce::PopupMenu menu;
+    const auto current = psr.patchName();
+    menu.addSectionHeader ("Factory");
+    for (auto& f : psr.instrument->factory) menu.addItem (f.name, true, f.name == current, [this, &f] { psr.loadPatch (f); });
+    menu.addColumnBreak();
+    menu.addSectionHeader ("My patches");
+    const auto files = userPatches();
+    for (auto& file : files) menu.addItem (file.getFileNameWithoutExtension(), true, file.getFileNameWithoutExtension() == current, [this, file] { psr.loadPatch (file); });
+    if (files.isEmpty()) menu.addItem ("None yet: use Save", false, false, [] {});
+    menu.addSeparator();
+    menu.addItem ("Show patch folder", [this] { psr.patchFolder().createDirectory(); psr.patchFolder().revealToUser(); });
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (patch).withDeletionCheck (*this));
+}
+
+void PsrEditor::stepPatch (int delta)
+{
+    const auto& factory = psr.instrument->factory;
+    const auto files = userPatches();
+    const int total = (int) factory.size() + files.size();
+    int index = -1;
+    for (int i = 0; i < total; ++i)
+        if ((i < (int) factory.size() ? factory[(size_t) i].name : files[i - (int) factory.size()].getFileNameWithoutExtension()) == psr.patchName()) { index = i; break; }
+    index = index < 0 ? 0 : (index + delta + total) % total;
+    if (index < (int) factory.size()) psr.loadPatch (factory[(size_t) index]);
+    else                              psr.loadPatch (files[index - (int) factory.size()]);
+}
+
+void PsrEditor::savePatch()
+{
+    const auto name = juce::File::createLegalFileName (psr.patchName().fromLastOccurrenceOf (": ", false, false));
+    askWhereToSave (psr.instrument->pads == 0 ? "Save patch" : "Save kit", psr.patchFolder().getChildFile (name), PsrProcessor::patchExtension,
+                    [this] (const juce::File& file) { return psr.savePatch (file); });
+}
+
+void PsrEditor::askWhereToSave (const juce::String& title, const juce::File& suggestion, const char* extension, std::function<bool (const juce::File&)> write)
+{
+    suggestion.getParentDirectory().createDirectory();
+    chooser = std::make_unique<juce::FileChooser> (title, suggestion.getSiblingFile (suggestion.getFileName() + extension), juce::String ("*") + extension);
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+        [safe = juce::Component::SafePointer<PsrEditor> (this), write = std::move (write), extension] (const juce::FileChooser& c)
+        {
+            if (safe == nullptr || c.getResult() == juce::File()) return;
+            if (! write (c.getResult().withFileExtension (extension)))
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Not saved", "The file could not be written: " + c.getResult().getFullPathName());
+        });
+}

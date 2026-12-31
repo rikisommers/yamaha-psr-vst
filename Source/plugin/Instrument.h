@@ -1,0 +1,71 @@
+// An Instrument is everything that differs between the plugins: engine, parameter table,
+// factory patches and panel layout. Processor and editor are shared.
+#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+
+struct ParamDef
+{
+    enum Kind { number, integer, choice, toggle };
+    juce::String id, name, label;       // name is what the host shows; label is the short panel text
+    Kind kind;
+    float min, max, initial, mid;       // mid: value at the knob's centre (numbers only)
+    juce::String unit;
+    juce::StringArray choices;
+    juce::String tip;
+    enum Off { never, atMin, atMax } off = never;       // the end of the range that shows as "Off"
+    int since = 1;                                      // plugin parameter version, so hosts keep the order of older ones
+    bool reversed = false;                              // chip rates and attenuations: stored as the chip has them, shown and turned the other way
+    juce::String from {};                               // patches older than this parameter: take it from this one instead,
+    float fromScale = 1.0f, fromOffset = 0.0f;          // scaled and shifted
+
+    juce::String text (float value) const;
+};
+
+struct Patch { juce::String name; std::vector<float> values; juce::StringArray sounds {}; };     // values in parameter order; sounds: what each pad holds
+struct Sound { juce::String category, name; std::vector<float> values; };                      // one pad's parameters
+
+struct PanelSpec { juce::String title; juce::Colour colour; juce::StringArray ids; int engine = -1; };     // engine: only shown while the pad uses it
+using RowSpec = std::vector<PanelSpec>;
+
+// One column per drum, pad, operator or section: its main controls in a stack, any trigger pads,
+// and an Edit button that opens the advanced rows. In 'main', an empty id leaves a gap and
+// "decay" is a pad's most relevant decay, whichever engine it uses.
+struct ColumnSpec
+{
+    juce::String title;
+    juce::StringArray main;
+    std::vector<RowSpec> advanced;
+    std::vector<std::pair<juce::String, int>> pads {};
+};
+
+class Instrument
+{
+public:
+    virtual ~Instrument() = default;
+    virtual void prepare (double sampleRate) = 0;
+    virtual void reset() = 0;
+    virtual void set (size_t param, float value) = 0;               // takes effect at commit()
+    virtual void commit() = 0;
+    virtual void midi (juce::uint8, juce::uint8, juce::uint8) = 0;
+    virtual void render (float* left, float* right, int numSamples) = 0;
+
+    juce::String name, subtitle;
+    juce::Colour accent;
+    bool isDrums = false;
+    std::vector<ParamDef> params;
+    std::vector<Patch> factory;
+    std::vector<ColumnSpec> columns;
+
+    // Pad kits: the parameters start with 'pads' equal blocks of padStride. The first soundSize of
+    // a block make up a sound; the rest (note, choke, pan) belong to the pad's place in the kit.
+    int pads = 0, padStride = 0, soundSize = 0;
+    std::vector<Sound> sounds;
+    static constexpr const char* inKit = "on";           // the pad parameter that says whether it is part of the kit
+    static int noteFor (const juce::String& soundName, const juce::String& category, const juce::Array<int>& taken);     // where General MIDI has it, if free
+    static juce::String padPrefix (int pad) { return "p" + juce::String (pad + 1) + "_"; }
+
+    int indexOf (const juce::String& id) const;
+};
+
+enum class InstrumentId { ym2413, ym3806, rhythmic6, fmDrums, rhythmicDrums, drumDesigner, count };
+std::unique_ptr<Instrument> createInstrument (InstrumentId);

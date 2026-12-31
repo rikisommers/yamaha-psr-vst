@@ -1,0 +1,371 @@
+// Drives each plugin without a host:  PluginTests [instrument 0-5] [output directory]
+// With a directory, saves an editor screenshot and a WAV auditioning every factory patch.
+#include "../Source/plugin/PluginEditor.h"
+#include <iostream>
+
+static int failures = 0;
+static void check (bool ok, const juce::String& what) { std::cout << (ok ? "ok    " : "FAIL  ") << what << std::endl; if (! ok) ++failures; }
+
+static void writeWav (const juce::File& wav, const std::vector<float> (&tape)[2])
+{
+    wav.deleteFile();
+    juce::FileOutputStream out (wav);
+    const int frames = (int) tape[0].size();
+    out.write ("RIFF", 4); out.writeInt (36 + frames * 4); out.write ("WAVEfmt ", 8); out.writeInt (16);
+    out.writeShort (1); out.writeShort (2); out.writeInt (48000); out.writeInt (192000); out.writeShort (4); out.writeShort (16);
+    out.write ("data", 4); out.writeInt (frames * 4);
+    for (int i = 0; i < frames; ++i) for (auto& t : tape) out.writeShort ((short) juce::roundToInt (juce::jlimit (-1.0f, 1.0f, t[(size_t) i]) * 32767.0f));
+}
+
+static void test (InstrumentId id, const juce::File& output)
+{
+    PsrProcessor p (id);
+    const auto& instrument = *p.instrument;
+    std::cout << "\n" << instrument.name << " (" << instrument.params.size() << " parameters, " << instrument.factory.size() << " patches)" << std::endl;
+    p.setPlayConfigDetails (0, 2, 48000.0, 512);
+    p.prepareToPlay (48000.0, 512);
+
+    juce::AudioBuffer<float> buffer (2, 512);
+    std::vector<float> tape[2], kitTape[2];
+    bool record = false;
+    const auto run = [&] (juce::MidiBuffer midi, int blocks = 1)
+    {
+        float peak = 0;
+        for (int i = 0; i < blocks; ++i)
+        {
+            p.processBlock (buffer, midi);
+            midi.clear();
+            peak = juce::jmax (peak, buffer.getMagnitude (0, 512));
+            if (record) for (int c = 0; c < 2; ++c) tape[c].insert (tape[c].end(), buffer.getReadPointer (c), buffer.getReadPointer (c) + 512);
+        }
+        return peak;
+    };
+    const auto set = [&] (const juce::String& param, float v) { auto* x = p.state.getParameter (param); x->setValueNotifyingHost (x->convertTo0to1 (v)); };
+    const auto value = [] (PsrProcessor& x, const ParamDef& d) { return x.state.getRawParameterValue (d.id)->load(); };
+    const auto notes = [&] (bool on) { juce::MidiBuffer m; for (int n : { 48, 60, 64, 67 }) m.addEvent (on ? juce::MidiMessage::noteOn (1, n, 0.85f) : juce::MidiMessage::noteOff (1, n), 0); return m; };
+    const auto beat = [] (int step)
+    {
+        juce::MidiBuffer m;
+        static const int pattern[8][2] = { { 36, 42 }, { 42, 0 }, { 38, 42 }, { 36, 46 }, { 36, 42 }, { 45, 41 }, { 38, 42 }, { 48, 49 } };
+        for (int n : pattern[step % 8]) if (n) m.addEvent (juce::MidiMessage::noteOn (10, n, 0.9f), 0);
+        return m;
+    };
+
+    bool complete = true;
+    juce::StringArray shown;
+    for (auto& column : instrument.columns)
+    {
+        for (auto& mainId : column.main) if (mainId.isNotEmpty() && mainId != "decay") shown.add (mainId);
+        for (auto& row : column.advanced) for (auto& panel : row) shown.addArray (panel.ids);
+    }
+    int switches = 0;                                           // "in the kit" is set by Add and Remove instead
+    for (auto& d : instrument.params) if (instrument.pads > 0 && d.id.endsWith ("_on")) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
+    check (complete && shown.size() + switches == (int) instrument.params.size(), "every parameter is on the panel once");
+
+    record = output.isDirectory();
+    for (auto& patch : instrument.factory)
+    {
+        p.loadPatch (patch);
+        run ({}, 4);
+        float loud = 0;
+        if (instrument.isDrums) for (int s = 0; s < 8; ++s) loud = juce::jmax (loud, run (beat (s), 18));
+        else { loud = run (notes (true), 80); run (notes (false), 50); }
+        record = false;
+        run ({}, 1500);
+        const float tail = run ({}, 10);
+        record = output.isDirectory();
+        check (loud > 0.05f && loud < 1.0f && tail < 0.003f, patch.name + ": peak " + juce::String (loud, 2) + ", tail " + juce::String (tail, 5));
+    }
+    record = false;
+
+    const auto silence = [&] { juce::MidiBuffer m; m.addEvent (juce::MidiMessage::allSoundOff (10), 0); run (m, 4); };
+    if (instrument.pads > 0)
+    {
+        for (int i = 0; i < 2; ++i) kitTape[i].swap (tape[i]);
+        for (auto& sound : instrument.sounds)
+        {
+            p.loadSound (0, sound);
+            run ({}, 2);
+            record = output.isDirectory();
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOn (10, juce::roundToInt (p.padValue (0, "note")), 0.9f), 0);
+            const float loud = run (m, 60);
+            record = false;
+            check (loud > 0.1f && loud < 1.0f && ! p.soundEdited (0), "sound " + sound.name + ": peak " + juce::String (loud, 2));
+            silence();
+        }
+
+        // The decay knob in a pad's column follows whatever the pad is playing.
+        const auto decayWith = [&] (float engine, float tone, float noise) { set ("p1_engine", engine); set ("p1_tone", tone); set ("p1_noise", noise); return juce::String (p.padDecayId (0)); };
+        check (decayWith (0, 1, 0) == "toneDecay" && decayWith (0, 0, 1) == "noiseDecay" && decayWith (1, 1, 0) == "opDecay" && decayWith (2, 1, 0) == "chipDecay", "each pad's column shows the decay that matters");
+
+        // A single sound moves between pads and kits; the pad keeps its note, pan and choke group.
+        const juce::TemporaryFile file (PsrProcessor::soundExtension);
+        set ("p1_tune", 123.0f);
+        set ("p1_cutoff", 777.0f);
+        check (p.soundEdited (0) && ! p.soundEdited (6), "an edited sound is noticed, on its own pad only");
+        check (p.saveSound (0, file.getFile()) && ! p.soundEdited (0), "one sound saves");
+        PsrProcessor q (id);
+        const float note = q.padValue (6, "note"), pan = q.padValue (6, "pan"), choke = q.padValue (6, "choke"), neighbour = q.padValue (5, "tune");
+        check (q.loadSound (6, file.getFile()) && std::abs (q.padValue (6, "tune") - 123.0f) < 0.1f && std::abs (q.padValue (6, "cutoff") - 777.0f) < 1.0f, "and loads onto another pad of another kit");
+        check (q.padValue (6, "note") == note && q.padValue (6, "pan") == pan && q.padValue (6, "choke") == choke && q.padValue (5, "tune") == neighbour, "leaving that pad's note, pan and choke, and the other pads, alone");
+        check (q.soundName (6) == file.getFile().getFileNameWithoutExtension() && q.patchEdited(), "the pad shows its name and the kit counts as edited");
+        check (! q.loadPatch (file.getFile()), "a sound file isn't mistaken for a kit");
+    }
+
+    // Every parameter at both extremes must stay finite and bounded.
+    p.loadPatch (instrument.factory.front());
+    bool sane = true;
+    for (size_t index = 0; index < instrument.params.size(); ++index)
+    {
+        if (instrument.pads > 0 && (int) index >= instrument.padStride && index + 1 < instrument.params.size()) continue;      // pads are alike
+        const auto& d = instrument.params[index];
+        for (float v : { d.min, d.max })
+        {
+            set (d.id, v);
+            auto m = notes (true);
+            m.addEvents (beat (0), 0, -1, 0);
+            const float peak = run (m, 6);
+            if (! std::isfinite (peak) || peak > 1.0f) { sane = false; std::cout << "      " << d.id << " = " << v << " -> " << peak << std::endl; }
+        }
+        set (d.id, d.initial);
+    }
+    check (sane, "parameter extremes stay bounded");
+
+    // Up must mean longer or louder on every envelope control, whatever the chip's registers do.
+    bool upright = true;
+    for (auto& d : instrument.params)
+    {
+        if (d.kind != ParamDef::integer || ! juce::StringArray { "Attack", "Decay", "Sustain", "Release", "Level", "Mod Level" }.contains (d.label)) continue;
+        auto* x = p.state.getParameter (d.id);
+        const auto low = x->getText (0.0f, 0), high = x->getText (1.0f, 0);
+        upright = upright && x->convertFrom0to1 (0.0f) == d.max && x->convertFrom0to1 (1.0f) == d.min && low.getIntValue() < high.getIntValue()
+               && std::abs (x->getValueForText (high) - 1.0f) < 1e-4f && std::abs (x->getValueForText (low)) < 1e-4f;
+    }
+    check (upright, "envelope and level controls read upwards");
+    if (id == InstrumentId::fmDrums)
+    {
+        const auto energy = [&] (float decay, float release)
+        {
+            p.loadPatch (instrument.factory.front());
+            p.state.getParameter ("snareDecay")->setValueNotifyingHost (decay);
+            p.state.getParameter ("snareRelease")->setValueNotifyingHost (release);
+            run ({}, 100);
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOn (10, 38, 0.9f), 0);
+            run (m, 1);
+            float sum = 0;
+            for (int i = 0; i < 40; ++i) { run ({}); sum += buffer.getRMSLevel (0, 0, 512); }
+            return sum;
+        };
+        check (energy (0.8f, 0.45f) > 1.3f * energy (0.2f, 0.45f) && energy (0.45f, 0.8f) > 1.3f * energy (0.45f, 0.2f), "turning Decay or Release up makes the snare longer");
+    }
+
+    // Patches and projects from when the toms shared one set of controls.
+    if (instrument.indexOf ("tomLowTune") >= 0)
+    {
+        p.loadPatch (instrument.factory.front());
+        const bool fm = id == InstrumentId::fmDrums;
+        const juce::String cutoff = fm ? "tom_cutoff" : "toms_cutoff";
+        set ("tomTune", fm ? 5.0f : 200.0f); set ("tomDecay", fm ? 3.0f : 300.0f); set (cutoff, 500.0f);
+        const auto strip = [&] (juce::XmlElement& xml)
+        { for (auto& d : instrument.params) if (d.since == 3) if (auto* e = xml.getChildByAttribute ("id", d.id)) xml.removeChildElement (e, true); };
+        const auto carried = [&] (PsrProcessor& q)
+        {
+            const auto get = [&] (const char* param) { return q.state.getRawParameterValue (param)->load(); };
+            return std::abs (get ("tomLowTune") - (fm ? -1.0f : 144.0f)) < 0.1f && std::abs (get ("tomHighTune") - (fm ? 11.0f : 280.0f)) < 0.1f
+                && std::abs (get ("tomLowDecay") - get ("tomDecay")) < 0.1f && std::abs (get ("tomHighDecay") - (fm ? 3.0f : 300.0f)) < 0.1f && std::abs (get ("tomHigh_cutoff") - 500.0f) < 0.5f;
+        };
+        const juce::TemporaryFile old (PsrProcessor::patchExtension);
+        p.savePatch (old.getFile());
+        auto xml = juce::parseXML (old.getFile());
+        strip (*xml);
+        xml->writeTo (old.getFile());
+        PsrProcessor a (id), b (id);
+        check (a.loadPatch (old.getFile()) && carried (a), "an older patch sets all three toms from its one set");
+        juce::MemoryBlock block;
+        p.getStateInformation (block);
+        auto state = juce::AudioProcessor::getXmlFromBinary (block.getData(), (int) block.getSize());
+        strip (*state);
+        juce::AudioProcessor::copyXmlToBinary (*state, block);
+        b.setStateInformation (block.getData(), (int) block.getSize());
+        check (carried (b), "and so does an older project");
+    }
+
+    // Building a kit: from nothing, adding, removing, putting back.
+    if (instrument.pads > 0)
+    {
+        p.newKit();
+        const auto hit = [&] (int note) { silence(); juce::MidiBuffer m; m.addEvent (juce::MidiMessage::noteOn (10, note, 0.9f), 0); return run (m, 8); };
+        const auto named = [&] (const char* name) -> const Sound& { return *std::find_if (instrument.sounds.begin(), instrument.sounds.end(), [&] (auto& s) { return s.name == name; }); };
+        check (p.padsInKit() == 0 && p.patchName() == "Untitled Kit" && ! p.patchEdited() && hit (36) == 0.0f, "a new kit is empty and silent");
+        const int kick = p.addPad (named ("Toy Kick")), second = p.addPad (named ("Fat Kick")), hat = p.addPad (named ("Toy Open Hat")), cymbal = p.addPad (named ("FM Cymbal"));
+        const auto note = [&] (int pad) { return juce::roundToInt (p.padValue (pad, "note")); };
+        check (kick == 0 && note (kick) == 36 && note (second) == 35 && note (hat) == 46 && note (cymbal) == 49 && p.padsInKit() == 15 && p.patchEdited(), "added instruments get their usual notes");
+        check (hit (36) > 0.1f && hit (46) > 0.05f, "and play");
+        p.removePad (second);
+        check (p.padsInKit() == 13 && hit (35) == 0.0f && hit (36) > 0.1f, "a removed instrument stops playing, the others don't");
+        const juce::TemporaryFile file (PsrProcessor::patchExtension);
+        PsrProcessor q (id);
+        check (p.savePatch (file.getFile()) && q.loadPatch (file.getFile()) && q.padsInKit() == 13 && q.soundName (hat) == "Toy Open Hat", "the kit saves and loads with just its instruments");
+        check (p.restorePad() == second && p.soundName (second) == "Fat Kick" && hit (35) > 0.1f, "the last one removed can be put back");
+        juce::Array<int> notesUsed;
+        while (p.addPad (named ("Rim")) >= 0) {}
+        for (int pad = 0; pad < instrument.pads; ++pad) notesUsed.addIfNotAlreadyThere (note (pad));
+        check (p.padsInKit() == (1 << instrument.pads) - 1 && notesUsed.size() == instrument.pads, "a full kit has 16 instruments, each on its own note");
+
+        std::unique_ptr<juce::AudioProcessorEditor> view (p.createEditor());
+        const auto shoot = [&] (const char* name)
+        {
+            if (! output.isDirectory()) return;
+            const auto png = output.getChildFile (name);
+            png.deleteFile();
+            juce::FileOutputStream stream (png);
+            juce::PNGImageFormat().writeImageToStream (view->createComponentSnapshot (view->getLocalBounds(), true, 1.6f), stream);
+        };
+        shoot ("Drum-Designer-16.png");
+        p.newKit();
+        view.reset (p.createEditor());
+        shoot ("Drum-Designer-empty.png");
+        p.addPad (named ("Toy Kick")); p.addPad (named ("Toy Snare")); p.addPad (named ("Toy Closed Hat"));
+        view.reset (p.createEditor());
+        shoot ("Drum-Designer-3.png");
+
+        const std::function<juce::Button* (juce::Component&, const juce::String&)> button = [&] (juce::Component& c, const juce::String& text) -> juce::Button*
+        {
+            if (auto* b = dynamic_cast<juce::Button*> (&c); b != nullptr && b->getButtonText() == text) return b;
+            for (auto* child : c.getChildren()) if (auto* b = button (*child, text)) return b;
+            return nullptr;
+        };
+        const auto question = [] { for (int i = 0; i < juce::ModalComponentManager::getInstance()->getNumModalComponents(); ++i) if (auto* w = dynamic_cast<juce::AlertWindow*> (juce::ModalComponentManager::getInstance()->getModalComponent (i))) return w; return (juce::AlertWindow*) nullptr; };
+        button (*view, "Remove")->onClick();
+        check (p.padsInKit() == 6 && p.inKit (p.selected), "Remove takes out the selected instrument and selects another");
+        button (*view, "Remove")->onClick(); button (*view, "Remove")->onClick();
+        check (p.padsInKit() == 0 && ! button (*view, "Remove")->isEnabled() && button (*view, "Add Instrument...")->isEnabled(), "an emptied kit can only be added to");
+        p.loadPatch (instrument.factory.front());
+        button (*view, "New Kit")->onClick();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+        check (p.padsInKit() == 0 && question() == nullptr, "New Kit starts at once when nothing would be lost");
+        p.addPad (named ("Toy Kick"));
+        for (int answer : { 0, 1 })
+        {
+            button (*view, "New Kit")->onClick();
+            for (int wait = 0; wait < 60 && question() == nullptr; ++wait) juce::MessageManager::getInstance()->runDispatchLoopUntil (50);     // it opens on a later turn
+            auto* w = question();
+            const bool asked = w != nullptr && p.padsInKit() == 1;
+            if (w != nullptr) w->exitModalState (answer);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+            check (asked && p.padsInKit() == (answer ? 0 : 1), answer ? "and does so when told to" : "asks before dropping unsaved changes, and keeps them on Cancel");
+        }
+    }
+
+    // Patches and host state round-trip.
+    juce::Random random (42);
+    for (auto& d : instrument.params) p.state.getParameter (d.id)->setValueNotifyingHost (random.nextFloat());
+    check (p.patchEdited(), "edits are noticed");
+    const juce::TemporaryFile temp (PsrProcessor::patchExtension);
+    check (p.savePatch (temp.getFile()) && ! p.patchEdited(), "patch saves");
+    juce::MemoryBlock saved;
+    p.getStateInformation (saved);
+    const auto same = [&] (PsrProcessor& a)
+    {
+        for (auto& d : instrument.params) if (std::abs (value (p, d) - value (a, d)) > (d.max - d.min) * 1e-3f) { std::cout << "      " << d.id << std::endl; return false; }
+        for (int pad = 0; pad < instrument.pads; ++pad) if (a.soundName (pad) != p.soundName (pad)) return false;
+        return a.patchName() == p.patchName();
+    };
+    PsrProcessor fromPatch (id), fromState (id), other (id == InstrumentId::ym2413 ? InstrumentId::ym3806 : InstrumentId::ym2413);
+    check (fromPatch.loadPatch (temp.getFile()) && same (fromPatch), "patch loads back identically");
+    fromState.setStateInformation (saved.getData(), (int) saved.getSize());
+    check (same (fromState) && ! fromState.patchEdited(), "host state restores identically");
+    check (! other.loadPatch (temp.getFile()), "another instrument refuses the patch");
+
+    p.loadPatch (instrument.factory.front());
+    if (output.isDirectory())
+    {
+        const auto base = output.getChildFile (instrument.name.replaceCharacter (' ', '-')).getFullPathName();
+        writeWav (base + "-all-patches.wav", instrument.pads > 0 ? kitTape : tape);
+        if (instrument.pads > 0) writeWav (base + "-all-sounds.wav", tape);
+    }
+
+    // The editor: closed, then with each Edit panel open (for kits, one pad per engine).
+    if (instrument.pads > 0) for (int engine = 1; engine < 3; ++engine) set (Instrument::padPrefix (engine) + "engine", (float) engine);
+    std::unique_ptr<juce::AudioProcessorEditor> editor (p.createEditor());
+    const std::function<juce::Button* (juce::Component&, const juce::String&)> find = [&] (juce::Component& c, const juce::String& title) -> juce::Button*
+    {
+        if (auto* b = dynamic_cast<juce::Button*> (&c); b != nullptr && b->getTitle() == title) return b;
+        for (auto* child : c.getChildren()) if (auto* b = find (*child, title)) return b;
+        return nullptr;
+    };
+    const std::function<void (juce::Component&, juce::Array<juce::Slider*>&)> collect = [&] (juce::Component& c, juce::Array<juce::Slider*>& found)
+    {
+        if (auto* s = dynamic_cast<juce::Slider*> (&c)) found.add (s);
+        for (auto* child : c.getChildren()) collect (*child, found);
+    };
+    const auto knobs = [&] { juce::Array<juce::Slider*> found; collect (*editor, found); return found; };
+    const auto snapshot = [&] (const juce::String& suffix)
+    {
+        if (! output.isDirectory()) return;
+        const auto png = output.getChildFile (instrument.name.replaceCharacter (' ', '-') + suffix + ".png");
+        png.deleteFile();
+        juce::FileOutputStream stream (png);
+        juce::PNGImageFormat().writeImageToStream (editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.6f), stream);
+    };
+
+    const int closedKnobs = knobs().size(), closedHeight = editor->getHeight(), width = editor->getWidth();
+    check (closedKnobs > 0 && closedHeight > 0, "editor opens at " + juce::String (width) + " x " + juce::String (closedHeight) + " with " + juce::String (closedKnobs) + " knobs");
+    snapshot ({});
+
+    const auto tipsOk = [&] (juce::Slider* k)
+    {
+        const auto text = k->getTextFromValue (k->getValue());
+        return text.isNotEmpty() && dynamic_cast<juce::TooltipClient*> (k)->getTooltip().startsWith (k->getTitle() + ": " + text);
+    };
+    bool valuesShown = true;
+    const auto mainKnobs = knobs();
+    for (auto* k : mainKnobs) valuesShown = valuesShown && k->getTextBoxPosition() == juce::Slider::TextBoxBelow && tipsOk (k);
+    check (valuesShown, "main knobs show their values");
+
+    bool hidden = true;
+    bool opens = true;
+    for (size_t i = 0; i < instrument.columns.size(); ++i)
+    {
+        const auto& column = instrument.columns[i];
+        if ((int) i < instrument.pads && ! p.inKit ((int) i)) continue;
+        auto* edit = find (*editor, "Edit " + column.title);
+        if (column.advanced.empty()) { opens = opens && edit == nullptr; continue; }
+        if (edit == nullptr) { opens = false; continue; }
+        edit->onClick();
+        for (auto* k : knobs()) if (! mainKnobs.contains (k)) hidden = hidden && k->getTextBoxPosition() == juce::Slider::NoTextBox && tipsOk (k);
+        const bool grew = knobs().size() > closedKnobs && editor->getHeight() * width > closedHeight * editor->getWidth() && edit->getToggleState();
+        if (! grew) std::cout << "      " << column.title << std::endl;
+        opens = opens && grew;
+        if (instrument.pads == 0 || i < 3) snapshot ("-edit-" + column.title.replaceCharacter (' ', '-'));
+    }
+    check (hidden, "advanced knobs show theirs in the tooltip");
+    check (opens, "every Edit button opens its own controls");
+    if (auto* last = find (*editor, "Edit " + instrument.columns[(size_t) p.selected].title)) last->onClick();
+    check (knobs().size() == closedKnobs && std::abs (editor->getHeight() - closedHeight) <= 1 && std::abs (editor->getWidth() - width) <= 1, "and closes them again, restoring the window size");
+
+    if (instrument.pads > 0)
+    {
+        const auto press = [&] (int pad)
+        {
+            auto* b = find (*editor, juce::MidiMessage::getMidiNoteName (juce::roundToInt (p.padValue (pad, "note")), true, true, 3) + ", " + p.soundName (pad));
+            if (b == nullptr) return false;
+            b->onClick();
+            return p.selected == pad && run ({}, 4) > 0.02f;
+        };
+        silence();
+        check (press (7) && press (2), "a pad's trigger selects and plays it");
+    }
+}
+
+int main (int argc, char** argv)
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    const auto output = argc > 2 ? juce::File (argv[2]) : juce::File();
+    for (int i = 0; i < (int) InstrumentId::count; ++i)
+        if (argc < 2 || juce::String (argv[1]).getIntValue() == i) test ((InstrumentId) i, output);
+    std::cout << "\n" << failures << " failure(s)" << std::endl;
+    return failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,70 @@
+# PSR and Rhythmic 6 instruments
+
+Emulations of early Yamaha PSR FM keyboards and the VTech Rhythmic 6, as six AU / VST3 / standalone instruments.
+
+| Plugin | Engine | Voices |
+|---|---|---|
+| PSR YM2413 | 2-operator FM (OPLL) | 9 |
+| PSR YM3806 | 4-operator FM (OPQ, PSR-60/70) | 8 |
+| Rhythmic 6 | YM2163 "DSG" square-wave synth | 4 |
+| PSR FM Drums | YM2413 rhythm mode, with the drum patches opened up for editing | GM notes |
+| Rhythmic 6 Drums | Analog percussion plus the YM2163's digital drums | GM notes |
+| Drum Designer | Up to 16 pads, each analog, FM (YM2413) or digital (YM2163) | One note per pad, your choice |
+
+All of them answer on every MIDI channel. 
+
+Each drum, pad, operator or section is a narrow column with its main controls. Row names are in the key at the left where the columns share them. **Edit** at the foot of a column opens its envelope, effects and other advanced controls below; click it again to close them. Effects that act on the whole plugin are under **Master** or **All Drums**.
+
+Hover over a control for its name, value and an explanation. Main knobs show their value; click it to type one. Double-click a knob to reset it.
+
+## Patches
+
+Every control is part of the patch; factory patches are ordinary starting points. **Save** writes to `~/Library/Audio/Presets/PSR/<plugin>/`. **Init** starts from plain settings.
+
+FM envelopes and levels use the chips' own steps, turned so that higher is longer (Attack, Decay, Release) or louder (Sustain, Level); the chips and saved patches count the other way. The filter envelope and the Rhythmic 6's ADSR use milliseconds and levels.
+
+## Drum machines
+
+In PSR FM Drums and Rhythmic 6 Drums, each drum has its own filter, LFO and crusher under its **Edit** button. The low, mid and high toms are separate drums. Each chip has only one tom voice, so FM or digital toms cut each other off; the analog ones overlap. **All Drums** then adds a second set over the whole kit. Chip Clock, Output and Leak are only there, because all the drums come from one chip.
+
+**Drum Designer** gives each pad its own engine, sweep, envelopes, filter, LFO and aliasing. Touch a column to select that pad; click its trigger to hear it.
+
+- **New Kit** starts empty. **Add Instrument** puts a factory sound or one of yours on a free pad, on its usual General MIDI note if that is free. **Remove** takes the selected pad out; Add Instrument can put the last one back.
+- **Save Sound** stores one pad's sound in `~/Library/Audio/Presets/PSR/Drum Designer/Sounds/`; it loads onto any pad of any kit. **Save Kit** stores the whole kit.
+- Note, choke group and pan belong to the pad, so loading a sound leaves them alone.
+- Pads with the same **Note** play together, as layers. Pads in the same **Choke** group cut each other off.
+- **Amp Decay** fades any engine out on top of its own decay; short values gate the sound.
+
+## Aliasing
+
+Signal path per voice: chip > output conversion > crusher > filter > tremolo. The two drum machines run crusher > filter > tremolo twice: once per drum, then for all drums.
+
+- **Chip Clock**: slows the emulated chip while keeping notes in tune, so the chip itself aliases. Envelopes slow down too, and very high notes fold down an octave.
+- **Output**: Clean, Linear or Stepped conversion to your sample rate. **Leak** blends aliasing into Clean.
+- **Crush Rate / Pre-filter / Bits / Jitter**: a second, low-quality converter.
+- **Overflow + Drive**: clip, wrap or fold at full scale.
+- **Mix**: plain against crushed.
+
+The filter comes after all of this, so it can tame what the aliasing adds. Output is soft-limited just below full scale.
+
+## Build
+
+    cmake -B build
+    cmake --build build -j8
+    ctest --test-dir build -j8
+
+`-DPSR_INSTALL_PLUGIN=ON` copies the plugins into your plug-in folders. `-DPSR_BUILD_PLUGIN=OFF` builds only the engine and its tests. `PluginTests <0-5> <dir>` saves a screenshot and a WAV of every factory patch.
+
+## Layout
+
+- `Source/dsp`: C++17, no JUCE, no allocation while rendering. `ChipSynth<Core>` wraps a chip core with voices and `VoiceShaper` (pitch, crusher, filter, LFO). `DrumSynths.h` holds the two drum machines, `DrumDesigner.h` the 16-pad designer.
+- `Source/plugin/Instruments.cpp`: parameters, factory patches and panel layout for each plugin. The processor and editor are shared.
+
+## How authentic is each part?
+
+- **YM2413, YM3806**: ymfm at the chips' native rates. The YM2413 factory voices are the chip's ROM patches as published with ymfm. ymfm marks some YM3806 behaviour (LFO, detune, key scaling, reverb) as guesswork.
+- **YM3806 voices**: original patches in the PSR style, not Yamaha's ROM data. The PSR-70's sampled drums (YM2154) are not included.
+- **YM2163**: register map, 32-step waves, envelopes, 7-bit DAC and 2-bit volume follow DSGemuEngine, whose wave table was traced from the datasheet (about +/-1 step). Its digital drums are approximations.
+- **Rhythmic 6 presets**: the ten names are those documented for the Rhythmic 2, its sibling with the same preset names. Which wave and envelope each uses is inferred.
+- **Analog drums**: modelled on the type of circuit, not on a Rhythmic 6 schematic.
+- **Not on the hardware**: per-voice filter, LFO, glide, pitch envelope, spread, crusher, the Rhythmic 6's ADSR, its notes below 122 Hz, editable drum voices, and everything in Drum Designer beyond the drum voices themselves.

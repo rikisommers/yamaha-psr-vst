@@ -2,6 +2,8 @@
 // factory patches and panel layout. Processor and editor are shared.
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <optional>
+#include "../dsp/EnvelopeCurve.h"
 
 struct ParamDef
 {
@@ -15,6 +17,7 @@ struct ParamDef
     enum Off { never, atMin, atMax } off = never;       // the end of the range that shows as "Off"
     int since = 1;                                      // plugin parameter version, so hosts keep the order of older ones
     bool reversed = false;                              // chip rates and attenuations: stored as the chip has them, shown and turned the other way
+    bool percent = false;                               // stored as 0-1, shown as 0-100 %
     juce::String from {};                               // patches older than this parameter: take it from this one instead,
     float fromScale = 1.0f, fromOffset = 0.0f;          // scaled and shifted
 
@@ -24,7 +27,13 @@ struct ParamDef
 struct Patch { juce::String name; std::vector<float> values; juce::StringArray sounds {}; };     // values in parameter order; sounds: what each pad holds
 struct Sound { juce::String category, name; std::vector<float> values; };                      // one pad's parameters
 
-struct PanelSpec { juce::String title; juce::Colour colour; juce::StringArray ids; int engine = -1; };     // engine: only shown while the pad uses it
+// What a panel's graph shows. 'amount' below 0 turns the shape upside down; at 0 it has no effect, and is dimmed.
+// 'why' is what to do about that, in a few words.
+struct EnvelopeView { psr::EnvelopeCurve curve; float amount = 1.0f; juce::String why {}; };
+using ValueOf = std::function<float (const juce::String& id)>;
+using EnvelopeGraph = std::function<EnvelopeView (const ValueOf&)>;
+
+struct PanelSpec { juce::String title; juce::Colour colour; juce::StringArray ids; int engine = -1; EnvelopeGraph graph {}; };     // engine: only shown while the pad uses it
 using RowSpec = std::vector<PanelSpec>;
 
 // One column per drum, pad, operator or section: its main controls in a stack, any trigger pads,
@@ -48,6 +57,9 @@ public:
     virtual void commit() = 0;
     virtual void midi (juce::uint8, juce::uint8, juce::uint8) = 0;
     virtual void render (float* left, float* right, int numSamples) = 0;
+
+    // Where an aliasing control is now if an envelope or LFO is moving it. Safe from the message thread.
+    virtual std::optional<float> live (const juce::String&, const ValueOf&) const { return {}; }
 
     juce::String name, subtitle;
     juce::Colour accent;

@@ -31,7 +31,7 @@ private:
 };
 
 // One parameter: a knob, switch or menu, whichever suits it.
-class Control : public juce::Component
+class Control : public juce::Component, private juce::Timer
 {
 public:
     Control (juce::AudioProcessorValueTreeState& s, const ParamDef& d, juce::Colour accent, bool showLabel = true, bool showValue = false) : weight (d.kind == ParamDef::choice ? 1.45f : 1.0f)
@@ -84,9 +84,29 @@ public:
         widget->setBounds (boxAttachment != nullptr ? r.withSizeKeepingCentre (getWidth() - 6, 26) : r);
     }
 
+    // Marks where modulation has taken the knob.
+    void follow (std::function<std::optional<float>()> f)
+    {
+        live = std::move (f);
+        timerCallback();
+        startTimerHz (30);
+    }
+
     const float weight;
 
 private:
+    void timerCallback() override
+    {
+        auto* k = dynamic_cast<juce::Slider*> (widget.get());
+        if (k == nullptr) return;
+        const auto now = live();
+        const juce::var mark = now ? juce::var (k->valueToProportionOfLength (juce::jlimit (k->getMinimum(), k->getMaximum(), (double) *now))) : juce::var();
+        if (k->getProperties()["live"] == mark) return;
+        k->getProperties().set ("live", mark);
+        k->repaint();
+    }
+
+    std::function<std::optional<float>()> live;
     juce::Label label;
     std::unique_ptr<juce::Component> widget;            // outlives the attachments below
     std::unique_ptr<juce::SliderParameterAttachment> sliderAttachment;
@@ -94,7 +114,79 @@ private:
     std::unique_ptr<juce::ComboBoxParameterAttachment> boxAttachment;
 };
 
-// A titled strip of controls.
+// The shape of an envelope over time, redrawn as its controls or their automation move.
+class Graph : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+{
+public:
+    Graph (PsrProcessor& p, const EnvelopeGraph& g, const juce::String& title, juce::Colour c) : psr (p), source (g), colour (c)
+    {
+        setTitle (title + " graph");
+        timerCallback();
+        startTimerHz (20);
+    }
+    float seconds() const { return span; }
+    const EnvelopeView& shown() const { return view; }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto box = getLocalBounds().toFloat().reduced (1.0f);
+        g.setColour (caseColour);
+        g.fillRoundedRectangle (box, 3.0f);
+        const auto area = box.reduced (4.0f, 4.0f).withTrimmedBottom (9.0f);
+        const bool flipped = view.amount < 0.0f, dim = view.amount == 0.0f;
+        const auto place = [&] (float t, float level) { return juce::Point<float> (area.getX() + area.getWidth() * juce::jmin (1.0f, t / span), flipped ? area.getY() + area.getHeight() * level : area.getBottom() - area.getHeight() * level); };
+
+        juce::Path line;
+        line.startNewSubPath (place (0, 0));
+        for (auto& p : view.curve.points)
+        {
+            if (p.seconds > span) { line.lineTo (place (span, view.curve.at (span))); break; }
+            line.lineTo (place (p.seconds, p.level));
+        }
+        auto fill = line;
+        fill.lineTo (place (juce::jmin (span, view.curve.end()), 0));
+        fill.closeSubPath();
+        g.setColour (colour.withAlpha (dim ? 0.07f : 0.22f));
+        g.fillPath (fill);
+        if (view.curve.keyUp >= 0.0f && view.curve.keyUp < span)
+        {
+            const float x = place (view.curve.keyUp, 0).x, dashes[] { 2.0f, 2.0f };
+            g.setColour (dimColour.withAlpha (0.6f));
+            g.drawDashedLine ({ x, area.getY(), x, area.getBottom() }, dashes, 2, 1.0f);
+        }
+        g.setColour (colour.withAlpha (dim ? 0.35f : 1.0f));
+        g.strokePath (line, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved));
+        g.setColour (dimColour);
+        g.setFont (font (9.0f));
+        const auto footer = box.reduced (4.0f, 0.0f).withTop (area.getBottom());
+        g.drawText (span < 0.999f ? juce::String (juce::roundToInt (span * 1000.0f)) + " ms" : juce::String (std::round (span * 10.0f) / 10.0f) + " s", footer, juce::Justification::centredRight);
+        if (dim) g.drawText (view.why.isEmpty() ? "no effect" : view.why, footer, juce::Justification::centredLeft);
+    }
+
+private:
+    void timerCallback() override
+    {
+        auto now = source ([this] (const juce::String& id) { auto* v = psr.state.getRawParameterValue (id); jassert (v != nullptr); return v != nullptr ? v->load() : 0.0f; });
+        const auto same = [] (const psr::EnvelopeCurve& a, const psr::EnvelopeCurve& b)
+        { return a.keyUp == b.keyUp && std::equal (a.points.begin(), a.points.end(), b.points.begin(), b.points.end(), [] (auto& p, auto& q) { return p.seconds == q.seconds && p.level == q.level; }); };
+        if (span > 0.0f && now.amount == view.amount && now.why == view.why && same (now.curve, view.curve)) return;
+        view = std::move (now);
+        span = 0.01f;                                           // round lengths, so that the scale holds still while a knob turns
+        for (float decade = 0.01f; span < view.curve.end() * 0.999f; decade *= 10.0f)
+            for (float step : { 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 5.0f, 7.0f, 10.0f }) if ((span = decade * step) >= view.curve.end() * 0.999f) break;
+        setTooltip ((colour == juce::Colour (0xffb38ad6) ? "Where the LFO takes its target: the bottom is the least it can be, the top the most" : "The envelope over time") + juce::String (view.curve.keyUp >= 0.0f ? "; the dashed line is where the key is let go" : "")
+                    + (view.amount == 0.0f ? ".\nDimmed because it has no effect: " + view.why : view.amount < 0.0f ? ".\nUpside down because Env Amt is negative" : ""));
+        repaint();
+    }
+
+    PsrProcessor& psr;
+    const EnvelopeGraph source;
+    const juce::Colour colour;
+    EnvelopeView view;
+    float span = 0.0f;
+};
+
+// A titled strip of controls, and the graph of their envelope if they have one.
 class Panel : public juce::Component
 {
 public:
@@ -107,7 +199,14 @@ public:
             auto* c = controls.add (new Control (p.state, p.instrument->params[(size_t) index], accent));
             addAndMakeVisible (c);
             weight += c->weight;
+            static const juce::StringArray movable { "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits" };
+            if (movable.contains (id) && p.instrument->indexOf ("lfo2Target") >= 0)
+                c->follow ([&p, id] { return p.instrument->live (id, [&p] (const juce::String& other) { return p.state.getRawParameterValue (other)->load(); }); });
         }
+        if (! spec.graph) return;
+        graph = std::make_unique<Graph> (p, spec.graph, spec.title, accent);
+        addAndMakeVisible (*graph);
+        weight += graphWeight;
     }
 
     void paint (juce::Graphics& g) override
@@ -129,6 +228,7 @@ public:
             c->setBounds (juce::Rectangle<float> (x, area.getY(), w, area.getHeight()).toNearestInt());
             x += w;
         }
+        if (graph != nullptr) graph->setBounds (juce::Rectangle<float> (x, area.getY(), area.getRight() - x, area.getHeight()).toNearestInt().withTrimmedTop (-10).reduced (2, 0));
     }
 
     float weight = 0.0f;
@@ -136,7 +236,9 @@ public:
 private:
     juce::String title;
     juce::Colour accent;
+    static constexpr float graphWeight = 2.2f;
     juce::OwnedArray<Control> controls;
+    std::unique_ptr<Graph> graph;
 };
 
 // One pad of the designer: number and note, with the name of the sound it holds.
@@ -406,6 +508,17 @@ void PanelLook::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h,
     g.strokePath (track, stroke);
     g.setColour (s.findColour (juce::Slider::rotarySliderFillColourId));
     g.strokePath (value, stroke);
+
+    if (const auto live = s.getProperties()["live"]; ! live.isVoid())      // an LFO or envelope is moving this one
+    {
+        const float to = start + (float) live * (end - start);
+        juce::Path swing;
+        swing.addCentredArc (centre.x, centre.y, radius - 2, radius - 2, 0, juce::jmin (to, angle), juce::jmax (to, angle), true);
+        g.setColour (inkColour.withAlpha (0.45f));
+        g.strokePath (swing, stroke);
+        g.setColour (inkColour);
+        g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (centre.getPointOnCircumference (radius - 2, to)));
+    }
 
     g.setColour (juce::Colour (0xff4a4d54));
     g.fillEllipse (juce::Rectangle<float> (radius * 1.3f, radius * 1.3f).withCentre (centre));

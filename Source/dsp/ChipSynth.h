@@ -4,6 +4,7 @@
 //   reset()  setClock (ratio)  setParams (Params)  tick (float* voices)
 //   keyOn (v, velocity)  keyOff (v)  setPitch (v, midiNote)
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include "VoiceAllocator.h"
 #include "VoiceShaper.h"
@@ -30,10 +31,14 @@ public:
         core.reset();
         voices.reset();
         shaper.reset();
-        resampler.reset();
+        output.reset();
+        modulation.reset();
         used.fill (false);
         untilControl = 0;
     }
+
+    // Where the envelope and LFOs have taken an aliasing control, for the display. Any thread may ask.
+    float live (int target) const { return moving[(size_t) target].load (std::memory_order_relaxed); }
 
     void setParams (const Params& p) { params = p; untilControl = 0; }
 
@@ -63,9 +68,9 @@ public:
         for (int i = 0; i < numSamples; ++i)
         {
             if (--untilControl <= 0) control();
-            float frame[N];
-            resampler.next ([this] (float* f) { core.tick (f); }, frame);
-            shaper.process (frame, left[i], right[i]);
+            float wet[N], dry[N];
+            output.next ([this] (float* f) { core.tick (f); }, [this] (float* f) { clean.tick (f); }, wet, dry);
+            shaper.process (wet, dry, left[i], right[i]);
         }
     }
 
@@ -74,39 +79,67 @@ private:
     {
         const auto& s = params.shape;
         core.setParams (params);
+        bool playing = false;
+        for (int i = 0; i < N; ++i) playing = playing || voices[i].gate;
+        if (! playing) output.rejoin (s);
         const int v = voices.noteOn (note, velocity, std::clamp (s.voices, 1, N));
         core.keyOff (v);
+        if (output.runsClean()) clean.keyOff (v);
         shaper.noteOn (v, (float) note, velocity, s);
+        modulation.noteOn (s);
         used[(size_t) v] = true;
+        newest = v;
         control();
         core.keyOn (v, s.velocity ? velocity : 1.0f);
+        if (output.runsClean()) clean.keyOn (v, s.velocity ? velocity : 1.0f);
     }
 
     void stop (int v)
     {
         core.keyOff (v);
+        if (output.runsClean()) clean.keyOff (v);
         shaper.noteOff (v);
     }
 
     void control()
     {
-        const auto& s = params.shape;
         untilControl = VoiceShaper<N>::controlBlock;
-        const double clock = std::clamp (s.chipClock, 5.0f, 200.0f) * 0.01;
-        core.setClock (clock);
-        resampler.configure (Core::nativeRate * clock, rate, (ResampleMode) s.resampleMode, s.leak);
+        const auto s = modulation.apply (params.shape, 1000.0f * VoiceShaper<N>::controlBlock / (float) rate);
+        const bool start = output.configure (Core::nativeRate, rate, s);
+        core.setClock (output.clockRatio (s));
         core.setParams (params);
         shaper.control (s);
+        const auto show = [this] (int target, float x) { moving[(size_t) target].store (x, std::memory_order_relaxed); };
+        using L = ShapeParams::AliasLfo;
+        show (L::mix, shaper.mix (newest));
+        show (L::clock, s.chipClock);
+        show (L::leak, s.leak);
+        show (L::jitter, s.crushJitter);
+        show (L::crushRate, s.crushRate);
+        show (L::crushBits, std::max (1.0f, (float) s.crushBits - s.bitsLost));
         for (int v = 0; v < N; ++v)
             if (used[(size_t) v]) core.setPitch (v, shaper.pitch (v));
+
+        // The same notes on a chip with nothing wrong with it, for Mix to blend towards.
+        if (! output.runsClean()) return;
+        if (start) { clean.reset(); clean.setClock (1.0); }
+        clean.setParams (params);
+        for (int v = 0; v < N; ++v)
+        {
+            if (used[(size_t) v]) clean.setPitch (v, shaper.pitch (v));
+            if (start && voices[v].gate) clean.keyOn (v, params.shape.velocity ? voices[v].velocity : 1.0f);
+        }
     }
 
-    Core core;
+    Core core, clean;
     Params params;
     VoiceAllocator<N> voices;
     VoiceShaper<N> shaper;
-    Resampler<N> resampler;
+    ChipOutput<N> output;
+    AliasModulation modulation;
     std::array<bool, N> used {};
+    std::array<std::atomic<float>, 7> moving {};                // by AliasLfo::Target
+    int newest = 0;                                             // voice
     double rate = 48000.0;
     int untilControl = 0;
 };

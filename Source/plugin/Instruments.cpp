@@ -16,6 +16,7 @@ juce::String ParamDef::text (float v) const
     }
     if ((off == atMin && v <= min + 1e-4f) || (off == atMax && v >= max - 1e-3f)) return "Off";
     if (unit == " Hz" && v >= 1000.0f) return juce::String (v / 1000.0f, 2) + " kHz";
+    if (percent) { v = std::round (v * 1000.0f) / 10.0f; return juce::String (v, std::abs (v - std::round (v)) < 0.05f ? 0 : 1) + " %"; }
     const float a = std::abs (v);
     if (a < 0.005f) v = 0.0f;               // never "-0.00"
     return juce::String (v, a >= 100.0f ? 0 : a >= 10.0f ? 1 : 2) + unit;
@@ -51,6 +52,11 @@ using S = ShapeParams;
 const juce::Colour fmColour { 0xff4fb3a5 }, dsgColour { 0xffe5823c }, drumColour { 0xffd9564f };
 const juce::Colour pitchColour { 0xffd8c26a }, filterColour { 0xff7ea6e0 }, lfoColour { 0xffb38ad6 }, aliasColour { 0xffe86fa0 }, outColour { 0xffa9b0a2 };
 
+double chipSpeed (const ValueOf& v) { return v ("crushMix") > 0.0f ? v ("chipClock") * 0.01 : 1.0; }     // at Mix 0 only the clean chip is heard
+
+template <typename T, typename = void> struct hasLive : std::false_type {};
+template <typename T> struct hasLive<T, std::void_t<decltype (std::declval<const T&>().live (0))>> : std::true_type {};
+
 template <typename Engine>
 class InstrumentFor : public Instrument
 {
@@ -63,6 +69,17 @@ public:
     void commit() override { engine.setParams (p); }
     void midi (juce::uint8 a, juce::uint8 b, juce::uint8 c) override { engine.midi (a, b, c); }
     void render (float* l, float* r, int n) override { engine.render (l, r, n); }
+
+    std::optional<float> live (const juce::String& id, const ValueOf& v) const override
+    {
+        if constexpr (hasLive<Engine>::value)
+        {
+            static constexpr const char* ids[] = { "", "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits" };     // as AliasLfo::Target
+            for (int target = 1; target < 7; ++target)
+                if (id == ids[target] && (aliasLfoTo (v, target) || (target == S::AliasLfo::mix && indexOf ("mixEnv") >= 0 && v ("mixEnv") != 0.0f))) return engine.live (target);
+        }
+        return {};
+    }
 
     // 'field' maps a P& to the member it controls; that one lambda gives default, setter and patch export.
     template <typename F>
@@ -142,8 +159,10 @@ public:
         choice (pre + "resample", title + "Chip Output", "Output", { "Clean", "Linear", "Stepped" }, SHAPE (resampleMode),
                 "How the chip's output reaches your sample rate. Clean: no added aliasing. Linear: some, with softened highs. Stepped: unfiltered, everything folds back");
         number (pre + "leak", title + "Alias Leak", "Leak", 0, 1, 0.5f, "", SHAPE (leak), "Clean output only: opens the anti-alias filter bit by bit, to blend in aliasing").off = ParamDef::atMin;
+        params.back().percent = true;
         juce::StringArray ids { "chipClock", "resample", "leak" };
         ids.addArray (addCrusher (pre, title, shape));
+        params[crushMix].tip = "How much of the aliasing you hear, from everything in this row. 0 %: the clean sound, as if none of it were set. 100 %: all of it";
         return ids;
     }
 
@@ -154,10 +173,33 @@ public:
         toggle (pre + "crushFilter", title + "Crush Pre-filter", "Pre-filter", SHAPE (crushPrefilter), "Softens the sound before crushing, for gentler aliasing");
         integer (pre + "crushBits", title + "Crush Bits", "Bits", 1, 16, SHAPE (crushBits), "Bit depth").off = ParamDef::atMax;
         number (pre + "crushJitter", title + "Crush Jitter", "Jitter", 0, 1, 0.5f, "", SHAPE (crushJitter), "Makes the crush clock unsteady, turning alias tones into noise").off = ParamDef::atMin;
+        params.back().percent = true;
         choice (pre + "overflow", title + "Overflow", "Overflow", { "Off", "Clip", "Wrap", "Fold" }, SHAPE (overflow), "What happens when Drive pushes past full scale. Wrap is digital overflow");
         number (pre + "drive", title + "Drive", "Drive", 0, 36, 12, " dB", SHAPE (driveDb), "Needs Overflow set to Clip, Wrap or Fold");
-        number (pre + "crushMix", title + "Crush Mix", "Mix", 0, 1, 0.5f, "", SHAPE (crushMix), "Balance between the plain and the crushed sound (Crush Rate through Drive)");
+        number (pre + "crushMix", title + "Crush Mix", "Mix", 0, 1, 0.5f, "", SHAPE (crushMix), "Balance between the plain and the crushed sound (Crush Rate through Drive). 0 %: no effect. 100 %: full effect").percent = true;
+        crushMix = params.size() - 1;
         return { "crushRate", "crushFilter", "crushBits", "crushJitter", "overflow", "drive", "crushMix" };
+    }
+
+    // Panels with a graph of their envelope. 'pre' is what their ids start with.
+    static PanelSpec filterPanel (const juce::String& title, const juce::StringArray& ids, const juce::String& pre = {})
+    {
+        const bool release = ids.contains (pre + "filterRelease");
+        return { title, filterColour, ids, -1, [pre, release] (const ValueOf& v)
+        {
+            return EnvelopeView { psr::timedCurve (v (pre + "filterAttack"), v (pre + "filterDecay"), v (pre + "filterSustain"), release ? v (pre + "filterRelease") : -1.0f),
+                                  v (pre + "filterType") < 0.5f ? 0.0f : v (pre + "filterEnv"), v (pre + "filterType") < 0.5f ? "filter is off" : "turn up Env Amt" };
+        } };
+    }
+    static EnvelopeGraph drumGraph (const juce::String& id, const juce::String& clock = "chipClock")
+    {
+        return [id, clock] (const ValueOf& v)
+        {
+            const auto get = [&] (const char* suffix) { return juce::roundToInt (v (id + suffix)); };
+            psr::OpllEnvelope e { get ("Attack"), get ("Decay"), get ("Sustain"), get ("Release") };
+            e.drum = true;
+            return EnvelopeView { psr::opllCurve (e, v (clock) * 0.01) };
+        };
     }
 
     // An envelope on the crusher's Mix, started by every note: a row of its own under ALIASING in the last column.
@@ -165,14 +207,74 @@ public:
     {
         const size_t first = params.size();
         const auto shape = [] (P& x) -> auto& { return x.shape; };
-        number ("mixEnv", "Mix Envelope Amount", "Env Amt", -1, 1, 0, "", SHAPE (mixEnv), "How far each key press moves the aliasing Mix. Up: turn Mix down and the aliasing comes in with the envelope. Down: the envelope takes it away");
+        number ("mixEnv", "Mix Envelope Amount", "Env Amt", -1, 1, 0, "", SHAPE (mixEnv), "How much of the Mix knob's amount follows this envelope. 100 %: aliasing rises and falls with it, and is never more than Mix. Below 0: upside down, so the envelope takes the aliasing away").percent = true;
         number ("mixAttack", "Mix Attack", "Attack", 0.1f, 5000, 100, " ms", SHAPE (mixAttackMs));
         number ("mixDecay", "Mix Decay", "Decay", 5, 8000, 400, " ms", SHAPE (mixDecayMs));
-        number ("mixSustain", "Mix Sustain", "Sustain", 0, 1, 0.5f, "", SHAPE (mixSustain));
+        number ("mixSustain", "Mix Sustain", "Sustain", 0, 1, 0.5f, "", SHAPE (mixSustain)).percent = true;
         number ("mixRelease", "Mix Release", "Release", 5, 8000, 400, " ms", SHAPE (mixReleaseMs));
         toggle ("mixSmooth", "Mix Smoothing", "Smooth", SHAPE (mixSmooth), "On: Mix glides, whether the envelope or automation moves it. Off: it moves in small steps, which adds some grit of its own");
         for (size_t i = first; i < params.size(); ++i) params[i].since = 5;
-        columns.back().advanced.push_back ({ { "ALIASING MIX ENVELOPE", aliasColour, { "mixEnv", "mixAttack", "mixDecay", "mixSustain", "mixRelease", "mixSmooth" } } });
+        columns.back().advanced.push_back ({ { "ALIASING MIX ENVELOPE", aliasColour, { "mixEnv", "mixAttack", "mixDecay", "mixSustain", "mixRelease", "mixSmooth" }, -1, [] (const ValueOf& v)
+        {
+            const float amount = v ("mixEnv"), mix = v ("crushMix");
+            const juce::String why = mix <= 0.0f ? "turn up Mix" : ! aliases (v) ? "no aliasing set" : "";
+            return EnvelopeView { psr::timedCurve (v ("mixAttack"), v ("mixDecay"), v ("mixSustain"), v ("mixRelease")), why.isEmpty() || amount == 0.0f ? amount : 0.0f, amount == 0.0f ? "turn up Env Amt" : why };
+        } } });
+    }
+
+    // LFO 2 and 3, for the aliasing controls that are percentages.
+    static bool aliasLfoTo (const ValueOf& v, int target)
+    {
+        for (const char* id : { "lfo2", "lfo3" }) if (juce::roundToInt (v (id + juce::String ("Target"))) == target && v (id + juce::String ("Amount")) != 0.0f) return true;
+        return false;
+    }
+    static bool aliases (const ValueOf& v)                      // is there anything for Mix to mix in?
+    {
+        return std::abs (v ("chipClock") - 100.0f) > 0.01f || v ("resample") > 0.5f || v ("leak") > 0.0f || v ("crushRate") < 49999.0f || v ("crushBits") < 15.5f || v ("overflow") > 0.5f
+            || aliasLfoTo (v, S::AliasLfo::crushRate) || aliasLfoTo (v, S::AliasLfo::crushBits) || aliasLfoTo (v, S::AliasLfo::clock) || aliasLfoTo (v, S::AliasLfo::leak);
+    }
+    void addAliasLfos()
+    {
+        const size_t first = params.size();
+        for (size_t n = 0; n < 2; ++n)
+        {
+            const auto number_ = juce::String ((int) n + 2), id = "lfo" + number_, title = "LFO " + number_ + " ";
+            const auto shape = [n] (P& x) -> auto& { return x.shape.aliasLfos[n]; };
+            choice (id + "Target", title + "Target", "Target", { "Off", "Mix", "Chip Clock", "Leak", "Jitter", "Crush Rate", "Bits" }, SHAPE (target), "The aliasing control that this LFO moves");
+            choice (id + "Shape", title + "Shape", "Shape", { "Triangle", "Sine", "Saw", "Ramp", "Square", "Random" }, SHAPE (shape));
+            number (id + "Rate", title + "Rate", "Rate", 0.02f, 60, 2, " Hz", SHAPE (rate));
+            number (id + "Amount", title + "Amount", "Amount", -1, 1, 0, "", SHAPE (amount), "How far the LFO moves its target. Mix: it swings between none and the knob's amount, never more. Crush Rate and Bits: from the knob's setting towards the most crushed, or below 0 % towards the cleanest. Chip Clock, Leak and Jitter: between the knob's setting and this far above or below it").percent = true;
+            toggle (id + "Sync", title + "Key Sync", "Key Sync", SHAPE (sync), "Restart the LFO on every note");
+            columns.back().advanced.push_back ({ { "LFO " + number_ + " (ALIASING)", lfoColour, { id + "Target", id + "Shape", id + "Rate", id + "Amount", id + "Sync" }, -1, [id] (const ValueOf& v) { return lfoView (id, v); } } });
+        }
+        for (size_t i = first; i < params.size(); ++i) params[i].since = 6;
+    }
+    // What the target really does, from the bottom of its range to the top. Always the same length of time, so that rates can be compared.
+    static constexpr float lfoWindow = 4.0f;
+    static EnvelopeView lfoView (const juce::String& id, const ValueOf& v)
+    {
+        using L = S::AliasLfo;
+        L o;
+        o.target = juce::roundToInt (v (id + "Target")); o.shape = juce::roundToInt (v (id + "Shape")); o.rate = v (id + "Rate"); o.amount = v (id + "Amount");
+        const float base = o.target == L::mix ? v ("crushMix") : o.target == L::clock ? v ("chipClock") * 0.01f : o.target == L::leak ? v ("leak") : o.target == L::jitter ? v ("crushJitter")
+                         : o.target == L::crushRate ? std::log10 (v ("crushRate") / 500.0f) * 0.5f : o.target == L::crushBits ? (v ("crushBits") - 1.0f) / 15.0f : 0.5f;
+        const float direction = o.target == L::crushRate || o.target == L::crushBits ? -1.0f : 1.0f;
+        const float low = o.target == L::clock ? 0.05f : 0.0f, high = o.target == L::clock ? 2.0f : 1.0f;
+        const auto reach = [&] (float add) { return std::clamp (o.target == L::mix ? base * (1.0f - std::max (0.0f, o.amount) + add) : base + direction * add, low, high) / high; };
+        const bool moves = std::abs (reach (o.amount) - reach (0.0f)) > 1e-4f;
+        EnvelopeView view;
+        const int cycles = (int) std::ceil (lfoWindow * o.rate), perCycle = juce::jlimit (8, 64, 512 / cycles);
+        for (int i = 0; i <= cycles * perCycle; ++i)
+        {
+            const float phase = (float) (i % perCycle) / (float) perCycle, seconds = (float) i / ((float) perCycle * o.rate);
+            const float step = std::sin ((float) (i / perCycle + 1) * 12.9898f) * 43758.547f;                           // "Random" is only an example
+            view.curve.add (std::min (seconds, lfoWindow), reach (psr::AliasModulation::offset (o, phase, 2.0f * (step - std::floor (step)) - 1.0f)));
+            if (seconds >= lfoWindow) break;
+        }
+        view.why = o.target == L::none ? "choose a target" : o.amount == 0.0f ? "turn up Amount" : ! moves ? (o.target == L::mix ? "turn up Mix" : o.amount * direction > 0.0f ? "turn the target down" : "turn the target up")
+                 : o.target == L::jitter && v ("crushRate") >= 49999.0f && ! aliasLfoTo (v, L::crushRate) ? "needs Crush Rate" : o.target == L::leak && v ("resample") > 0.5f ? "needs Clean output" : o.target == L::mix && ! aliases (v) ? "no aliasing set" : "";
+        view.amount = view.why.isEmpty() ? 1.0f : 0.0f;
+        return view;
     }
 
     // One drum's own effects, for that drum's column. They come before the ones for all drums.
@@ -190,7 +292,7 @@ public:
         }
         for (auto& c : columns)
             if (c.title == columnTitle)
-                for (auto& row : { RowSpec { { "FILTER", filterColour, filter } }, RowSpec { { "LFO", lfoColour, lfo } }, RowSpec { { "CRUSHER", aliasColour, crusher } } }) c.advanced.push_back (row);
+                for (auto& row : { RowSpec { filterPanel ("FILTER", filter, id + "_") }, RowSpec { { "LFO", lfoColour, lfo } }, RowSpec { { "CRUSHER", aliasColour, crusher } } }) c.advanced.push_back (row);
     }
 
     // Everything that acts on the whole instrument, as its last columns: pitch for synths, then a
@@ -224,7 +326,7 @@ public:
         while (main.size() < 3) main.insert (0, "");
         main.add ("level");
         RowSpec last { { "LFO", lfoColour, lfo }, { "OUTPUT", outColour, output } };
-        std::vector<RowSpec> advanced { { { "FILTER", filterColour, filter } }, last, { { "ALIASING", aliasColour, aliasing } } };
+        std::vector<RowSpec> advanced { { filterPanel ("FILTER", filter) }, last, { { "ALIASING", aliasColour, aliasing } } };
         if (! extra.empty()) advanced.insert (advanced.begin(), extra);
         columns.push_back ({ isDrums ? "ALL DRUMS" : "MASTER", main, advanced });
     }
@@ -237,6 +339,7 @@ public:
     }
 
     P initial;
+    size_t crushMix = 0;                                        // index of the Mix last added
 private:
     P p;
     std::vector<std::function<void (P&, float)>> setters;
@@ -285,10 +388,15 @@ std::unique_ptr<Instrument> makeYm2413()
 
     const auto ids = [] (const juce::String& id, std::initializer_list<const char*> suffixes) { juce::StringArray a; for (auto* s : suffixes) a.add (id + s); return a; };
     const auto advanced = [&] (const juce::String& id) -> std::vector<RowSpec>
-    { return { { { "ENVELOPE", fmColour, ids (id, { "Attack", "Decay", "Sustain", "Release", "Held" }) }, { "KEYBOARD AND CHIP LFO", fmColour, ids (id, { "Ksl", "Ksr", "Trem", "Vib" }) } } }; };
+    { return { { { "ENVELOPE", fmColour, ids (id, { "Attack", "Decay", "Sustain", "Release", "Held" }), -1, [id] (const ValueOf& v)
+        {
+            const auto get = [&] (const char* suffix) { return juce::roundToInt (v (id + suffix)); };
+            return EnvelopeView { psr::opllCurve ({ get ("Attack"), get ("Decay"), get ("Sustain"), get ("Release"), get ("Held") != 0, get ("Ksr") != 0, id == "car", v ("sustain") > 0.5f }, chipSpeed (v)) };
+        } }, { "KEYBOARD AND CHIP LFO", fmColour, ids (id, { "Ksl", "Ksr", "Trem", "Vib" }) } } }; };
     i->columns.push_back ({ "MODULATOR", { "modMult", "modHalf", "feedback", "modLevel" }, advanced ("mod") });
     i->columns.push_back ({ "CARRIER", { "carMult", "carHalf", "sustain" }, advanced ("car") });
     i->addShaping (OpllCore::numVoices, "YM2413");
+    i->addAliasLfos();
 
     for (auto& voice : opllRom)
     {
@@ -332,7 +440,13 @@ std::unique_ptr<Instrument> makeYm3806()
         i->choice (id + "Wave", name + "Wave", "Wave", { "Sine", "Half" }, [n] (P& p) -> auto& { return p.patch.ops[(size_t) n].wave; });
         i->toggle (id + "Trem", name + "Tremolo", "Tremolo", [n] (P& p) -> auto& { return p.patch.ops[(size_t) n].tremolo; }, "Respond to the chip LFO's Amp depth");
         i->columns.push_back ({ "OPERATOR " + juce::String (n + 1), { id + "Mult", id + "Detune", id + "Wave", id + "Level" },
-                                { { { "ENVELOPE", fmColour, { id + "Attack", id + "Decay", id + "Sustain", id + "Fade", id + "Release" } }, { "KEYBOARD AND CHIP LFO", fmColour, { id + "Ksr", id + "Trem" } } } } });
+                                { { { "ENVELOPE", fmColour, { id + "Attack", id + "Decay", id + "Sustain", id + "Fade", id + "Release" }, -1, [id] (const ValueOf& v)
+                                {
+                                    const auto get = [&] (const char* suffix) { return juce::roundToInt (v (id + suffix)); };
+                                    OpqOperator o;
+                                    o.attack = get ("Attack"); o.decay = get ("Decay"); o.sustainLevel = get ("Sustain"); o.sustainRate = get ("Fade"); o.release = get ("Release"); o.keyScaleRate = get ("Ksr");
+                                    return EnvelopeView { psr::opqCurve (o, v ("reverb") > 0.5f, chipSpeed (v)) };
+                                } }, { "KEYBOARD AND CHIP LFO", fmColour, { id + "Ksr", id + "Trem" } } } } });
     }
     i->integer ("algorithm", "Algorithm", "Algorithm", 0, 7, [] (P& p) -> auto& { return p.patch.algorithm; },
                 "0-3: only op 4 is heard, the rest modulate. 4: two 2-op pairs (1>2, 3>4). 5: op 1 modulates 2, 3 and 4. 6: 1>2, plus 3 and 4. 7: all four heard");
@@ -345,6 +459,7 @@ std::unique_ptr<Instrument> makeYm3806()
     i->columns.push_back ({ "VOICE", { "algorithm", "feedback", "pair" }, { { { "CHIP LFO AND REVERB", fmColour, { "chipLfoRate", "chipLfoPitch", "chipLfoAmp", "reverb" } } } } });
     i->addShaping (OpqCore::numVoices, "YM3806");
     i->addMixEnvelope();
+    i->addAliasLfos();
 
     for (auto& voice : opqPresets) { auto p = i->initial; p.patch = voice.patch; i->patch (voice.name, p); }
     const auto variant = [&] (const char* name, size_t from, auto edit) { auto p = i->initial; p.patch = opqPresets[from].patch; edit (p); i->patch (name, p); };
@@ -353,8 +468,8 @@ std::unique_ptr<Instrument> makeYm3806()
     variant ("Alias: Folded Lead", 10, [] (P& p) { p.shape.overflow = S::fold; p.shape.driveDb = 8; p.shape.crushRate = 14000; p.shape.voices = 1; p.shape.glideMs = 80; p.shape.level = -15; });
     variant ("Fifth Stack", 1, [] (P& p) { p.pairOffset = 7; p.shape.filterType = S::lowPass12; p.shape.cutoff = 900; p.shape.filterEnv = 3; p.shape.decayMs = 600; p.shape.sustain = 0.4f; });
     for (auto& voice : opqMatchedPresets) { auto p = i->initial; p.patch = voice.patch; if (juce::String (voice.name) == "Round E. Piano") p.shape.level = 9; i->patch (voice.name, p); }
-    variant ("Alias: Crushed Attack", 0, [] (P& p) { p.shape.crushRate = 5000; p.shape.crushBits = 8; p.shape.crushMix = 0; p.shape.mixEnv = 1; p.shape.mixDecayMs = 250; });
-    variant ("Alias: Rusting Strings", 2, [] (P& p) { p.shape.crushRate = 7000; p.shape.crushMix = 0; p.shape.mixEnv = 0.8f; p.shape.mixAttackMs = 2500; p.shape.mixSustain = 1; p.shape.mixReleaseMs = 600; p.shape.mixSmooth = true; });
+    variant ("Alias: Crushed Attack", 0, [] (P& p) { p.shape.crushRate = 5000; p.shape.crushBits = 8; p.shape.mixEnv = 1; p.shape.mixDecayMs = 250; });
+    variant ("Alias: Rusting Strings", 2, [] (P& p) { p.shape.crushRate = 7000; p.shape.crushMix = 0.8f; p.shape.mixEnv = 1; p.shape.mixAttackMs = 2500; p.shape.mixSustain = 1; p.shape.mixReleaseMs = 600; p.shape.mixSmooth = true; });
     return i;
 }
 
@@ -374,8 +489,15 @@ std::unique_ptr<Instrument> makeRhythmic6()
     i->number ("release", "Release", "Release", 1, 8000, 400, " ms", [] (P& p) -> auto& { return p.releaseMs; }, "Used when Envelope is ADSR");
     i->integer ("dacBits", "DAC Bits", "DAC Bits", 2, 7, [] (P& p) -> auto& { return p.dacBits; }, "The real chip has 7");
     i->columns.push_back ({ "WAVE", { "wave", "dacBits" }, {} });
-    i->columns.push_back ({ "ENVELOPE", { "envelope", "sustain" }, { { { "ADSR (WHEN ENVELOPE IS SET TO ADSR)", dsgColour, { "attack", "decay", "sustainLevel", "release" } } } } });
+    i->columns.push_back ({ "ENVELOPE", { "envelope", "sustain" }, { { { "ADSR (WHEN ENVELOPE IS SET TO ADSR)", dsgColour, { "attack", "decay", "sustainLevel", "release" }, -1, [] (const ValueOf& v)
+    {
+        DsgCore::Params p;                                      // the graph follows whichever envelope is chosen
+        p.envelope = juce::roundToInt (v ("envelope")); p.sustain = v ("sustain") > 0.5f;
+        p.attackMs = v ("attack"); p.decayMs = v ("decay"); p.sustainLevel = v ("sustainLevel"); p.releaseMs = v ("release");
+        return EnvelopeView { psr::dsgCurve (p) };
+    } } } } });
     i->addShaping (DsgCore::numVoices, "YM2163");
+    i->addAliasLfos();
 
     // The ten panel names are the real ones; which wave and envelope each used is inferred.
     struct Preset { const char* name; int wave, envelope; bool sustain; };
@@ -421,16 +543,16 @@ std::unique_ptr<Instrument> makeFmDrums()
     i->number ("kickTune", "Kick Tune", "Tune", -24, 36, 0, " st", [] (P& p) -> auto& { return p.kickTune; });
     i->number ("snareTune", "Snare and Hat Tune", "Tune", -24, 36, 0, " st", [] (P& p) -> auto& { return p.snareTune; }, "Snare and hat share one channel on the chip, so this moves both");
     i->number ("tomTune", "Mid Tom and Cymbal Tune", "Tune", -24, 36, 0, " st", [] (P& p) -> auto& { return p.tomTune; }, "Toms and cymbal share one channel on the chip: the cymbal follows this one");
-    const auto tomColumn = [] (const char* title, const juce::String& id, const char* pad, int note) -> ColumnSpec
-    { return { title, { id + "Tune", id + "Decay", id + "Release", id + "Level" }, { { { title, drumColour, { id + "Mult", id + "Attack", id + "Sustain" } } } }, { { pad, note } } }; };
+    const auto tomColumn = [&] (const char* title, const juce::String& id, const char* pad, int note) -> ColumnSpec
+    { return { title, { id + "Tune", id + "Decay", id + "Release", id + "Level" }, { { { title, drumColour, { id + "Mult", id + "Attack", id + "Sustain" }, -1, i->drumGraph (id) } } }, { { pad, note } } }; };
     i->columns = {
         { "KICK", { "kickTune", "kickDecay", "kickRelease", "kickLevel" },
-          { { { "KICK", drumColour, { "kickMult", "kickAttack", "kickSustain", "kickHalf" } } },
-            { { "KICK MODULATOR", fmColour, { "kickModLevel", "kickFeedback", "kickModMult", "kickModAttack", "kickModDecay", "kickModSustain", "kickModRelease", "kickModHalf" } } } }, { { "Kick", 36 } } },
-        { "SNARE",  { "snareTune", "snareDecay", "snareRelease", "snareLevel" },   { { { "SNARE", drumColour, { "snareMult", "snareAttack", "snareSustain" } } } }, { { "Snare", 38 } } },
+          { { { "KICK", drumColour, { "kickMult", "kickAttack", "kickSustain", "kickHalf" }, -1, i->drumGraph ("kick") } },
+            { { "KICK MODULATOR", fmColour, { "kickModLevel", "kickFeedback", "kickModMult", "kickModAttack", "kickModDecay", "kickModSustain", "kickModRelease", "kickModHalf" }, -1, i->drumGraph ("kickMod") } } }, { { "Kick", 36 } } },
+        { "SNARE",  { "snareTune", "snareDecay", "snareRelease", "snareLevel" },   { { { "SNARE", drumColour, { "snareMult", "snareAttack", "snareSustain" }, -1, i->drumGraph ("snare") } } }, { { "Snare", 38 } } },
         tomColumn ("LOW TOM", "tomLow", "Low", 41), tomColumn ("MID TOM", "tom", "Mid", 45), tomColumn ("HIGH TOM", "tomHigh", "High", 48),
-        { "HAT",    { "", "hatDecay", "hatRelease", "hatLevel" },           { { { "HAT", drumColour, { "hatMult", "hatAttack", "hatSustain" } } } }, { { "Hat", 42 } } },
-        { "CYMBAL", { "", "cymbalDecay", "cymbalRelease", "cymbalLevel" }, { { { "CYMBAL", drumColour, { "cymbalMult", "cymbalAttack", "cymbalSustain" } } } }, { { "Cymbal", 49 } } } };
+        { "HAT",    { "", "hatDecay", "hatRelease", "hatLevel" },           { { { "HAT", drumColour, { "hatMult", "hatAttack", "hatSustain" }, -1, i->drumGraph ("hat") } } }, { { "Hat", 42 } } },
+        { "CYMBAL", { "", "cymbalDecay", "cymbalRelease", "cymbalLevel" }, { { { "CYMBAL", drumColour, { "cymbalMult", "cymbalAttack", "cymbalSustain" }, -1, i->drumGraph ("cymbal") } } }, { { "Cymbal", 49 } } } };
     i->addShaping (1, "YM2413");
     i->addDrumEffects ("KICK", FmDrumCore::kick, "kick", "Kick");
     i->addDrumEffects ("SNARE", FmDrumCore::snare, "snare", "Snare");
@@ -677,11 +799,12 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         const auto own = [&pre] (juce::StringArray ids) { for (auto& id : ids) id = pre + id; return ids; };
         const juce::Colour padColour { 0xffd9d2c0 };
         i->columns.push_back ({ "PAD " + juce::String (n + 1), { pre + "engine", pre + "tune", "decay", pre + "level" }, {
-            { { "PITCH SWEEP", drumColour, own ({ "sweep", "sweepTime" }) }, { "AMP", pitchColour, own ({ "ampAttack", "ampHold", "ampDecay", "velocity" }) }, { "PAD", padColour, own ({ "pan", "note", "choke" }) } },
+            { { "PITCH SWEEP", drumColour, own ({ "sweep", "sweepTime" }) }, { "AMP", pitchColour, own ({ "ampAttack", "ampHold", "ampDecay", "velocity" }), -1, [pre] (const ValueOf& v)
+            { const float decay = v (pre + "ampDecay"); return EnvelopeView { psr::holdCurve (v (pre + "ampAttack"), v (pre + "ampHold"), decay >= Pad::maxDecayMs ? -1.0f : decay) }; } }, { "PAD", padColour, own ({ "pan", "note", "choke" }) } },
             { { "ANALOG", drumColour, own ({ "tone", "toneDecay", "click", "noise", "noiseDecay", "noiseTone", "noiseClock", "bursts" }), Pad::analog },
-              { "FM", fmColour, own (operators[0]), Pad::fm }, { "FM MODULATOR (2-OPERATOR ONLY)", fmColour, own (operators[1]), Pad::fm },
+              { "FM", fmColour, own (operators[0]), Pad::fm, i->drumGraph (pre + "op", pre + "chipClock") }, { "FM MODULATOR (2-OPERATOR ONLY)", fmColour, own (operators[1]), Pad::fm, i->drumGraph (pre + "mod", pre + "chipClock") },
               { "DIGITAL", dsgColour, own ({ "chipType", "chipDecay", "dacBits" }), Pad::digital } },
-            { { "FILTER", filterColour, own (filter) }, { "LFO", lfoColour, own (lfo) } },
+            { i->filterPanel ("FILTER", own (filter), pre), { "LFO", lfoColour, own (lfo) } },
             { { "ALIASING", aliasColour, own (aliasing) } } } });
     }
     i->pads = numPads;
@@ -697,7 +820,7 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         for (auto* id : { "overflow", "drive" }) crusher.removeString (pre + id);        // these two are on the column itself
         for (size_t k = first; k < i->params.size(); ++k) i->params[k].since = 4;
         i->columns.push_back ({ "ALL PADS", { pre + "overflow", pre + "drive", "", "kitLevel" },
-                                { { { "ALL PADS: CRUSHER", aliasColour, crusher } }, { { "ALL PADS: FILTER", filterColour, allFilter } }, { { "ALL PADS: LFO", lfoColour, allLfo } } } });
+                                { { { "ALL PADS: CRUSHER", aliasColour, crusher } }, { i->filterPanel ("ALL PADS: FILTER", allFilter, pre) }, { { "ALL PADS: LFO", lfoColour, allLfo } } } });
     }
 
     // ---- Factory sounds

@@ -16,14 +16,21 @@ class Resampler
 {
 public:
     // leak 0..1 opens the anti-alias filter past Nyquist, letting progressively more fold back.
-    void configure (double inRate, double outRate, ResampleMode newMode, float leak)
+    void configure (double nativeRate, double clock, double outRate, ResampleMode newMode, float leak)
     {
-        step = inRate / outRate;
+        const double full = nativeRate / outRate;
+        step = full * clock;
         mode = newMode;
         const double clean = std::min (1.0, 1.0 / step) * 0.92;
         cutoff = (float) (clean * std::pow (2.0 / clean, (double) leak));
         half = std::clamp ((int) std::ceil (crossings / cutoff), 2, maxTaps / 2);
+        // Every mode is as late as the clean one at full clock, so that they can be mixed. Only a slow, clean chip needs longer.
+        delay = std::clamp ((int) std::lround (std::ceil (crossings * std::max (1.0, full) / 0.92) * clock), 1, maxTaps / 2);
+        if (mode == ResampleMode::clean) delay = std::max (delay, half);
     }
+
+    // Lines this one up with another that has been running on the same clock.
+    void follow (const Resampler& other) { history = other.history; write = other.write; frac = other.frac; }
 
     void reset()
     {
@@ -44,14 +51,21 @@ public:
             for (int c = 0; c < Channels; ++c)
                 history[(size_t) c][(size_t) write] = history[(size_t) c][(size_t) (write + maxTaps)] = frame[c];
         }
+        read (*this, out);
+    }
 
-        const float t = (float) frac;
+    // What 'source' has just been given, heard with this one's settings.
+    void read (const Resampler& source, float* out) const
+    {
+        const auto& history = source.history;
+        const int write = source.write;
+        const float t = (float) source.frac;
         if (mode != ResampleMode::clean)
         {
             for (int c = 0; c < Channels; ++c)
             {
-                const float* h = history[(size_t) c].data() + write;
-                out[c] = mode == ResampleMode::stepped ? h[0] : h[1] + t * (h[0] - h[1]);
+                const float* h = history[(size_t) c].data() + write + delay - 1;
+                out[c] = mode == ResampleMode::stepped ? h[1] : h[1] + t * (h[0] - h[1]);
             }
             return;
         }
@@ -70,7 +84,7 @@ public:
         const float norm = 1.0f / sum;
         for (int c = 0; c < Channels; ++c)
         {
-            const float* h = history[(size_t) c].data() + write;
+            const float* h = history[(size_t) c].data() + write + delay - half;
             float acc = 0.0f;
             for (int i = 0; i < taps; ++i) acc += h[i] * weights[(size_t) i];
             out[c] = acc * norm;
@@ -99,7 +113,7 @@ private:
     std::array<std::array<float, maxTaps * 2>, Channels> history {};
     double step = 1.0, frac = 0.0;
     float cutoff = 0.92f;
-    int half = 9, write = 0;
+    int half = 9, delay = 9, write = 0;
     ResampleMode mode = ResampleMode::clean;
 };
 

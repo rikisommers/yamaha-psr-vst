@@ -47,7 +47,7 @@ public:
             if (--untilControl <= 0) control();
             float buses[Buses] {};
             self().next (buses);
-            shaper.process (buses, left[i], right[i]);
+            shaper.process (buses, buses, left[i], right[i]);
         }
     }
 
@@ -55,7 +55,6 @@ protected:
     void ping (int bus, float velocity) { shaper.noteOn (bus, 60.0f, velocity, params.shape); }
     void pingFx (int drum, float velocity) { for (int i = 0; i < Sources; ++i) drumFx[(size_t) drum].noteOn (i, 60.0f, velocity, params.fx[(size_t) drum]); }
     void applyFx (int drum, float* sources) { drumFx[(size_t) drum].insert (sources); }
-    double clockRatio() const { return std::clamp (params.shape.chipClock, 5.0f, 200.0f) * 0.01; }
 
     Params params;
     double rate = 48000.0;
@@ -85,16 +84,20 @@ struct FmDrumParams : FmDrumCore::Params
 class FmDrumSynth : public DrumSynth<FmDrumSynth, FmDrumParams, 3, FmDrumParams::numFx, 1>
 {
 public:
-    void resetSources() { core.reset(); resampler.reset(); }
+    void resetSources() { core.reset(); output.reset(); }
     void updateSources()
     {
-        core.setClock (clockRatio());
+        const bool start = output.configure (FmDrumCore::nativeRate, rate, params.shape);
+        core.setClock (output.clockRatio (params.shape));
         core.setParams (params);
-        resampler.configure (FmDrumCore::nativeRate * clockRatio(), rate, (ResampleMode) params.shape.resampleMode, params.shape.leak);
+        if (start) { clean.reset(); clean.setClock (1.0); }
+        if (output.runsClean()) clean.setParams (params);
     }
     void hit (Drum d, float velocity)
     {
+        output.rejoin (params.shape);
         const int voice = core.trigger (d, velocity);
+        if (output.runsClean()) clean.trigger (d, velocity);
         if (voice < 0) return;
         pingFx (voice == FmDrumCore::tom ? tomFx() : voice, velocity);
         ping (busOf[voice], velocity);
@@ -102,7 +105,7 @@ public:
     void next (float* buses)
     {
         float drums[FmDrumParams::numFx] {};
-        resampler.next ([this] (float* f) { core.tick (f); }, drums);
+        output.next ([this] (float* f) { core.tick (f); }, [this] (float* f) { clean.tick (f); }, drums, params.shape.crushMix);
         if (tomFx() != FmDrumCore::tom) std::swap (drums[tomFx()], drums[FmDrumCore::tom]);
         for (int d = 0; d < FmDrumParams::numFx; ++d)           // all of them, so that filters ring out
         {
@@ -114,8 +117,8 @@ public:
 private:
     int tomFx() const { return core.lastTom() == Drum::tomLow ? (int) FmDrumParams::tomLowFx : core.lastTom() == Drum::tomHigh ? (int) FmDrumParams::tomHighFx : (int) FmDrumCore::tom; }
     static constexpr int busOf[] = { 0, 1, 1, 2, 2, 2, 2 };     // as the chip pairs them: kick | snare + hat | toms + cymbal
-    FmDrumCore core;
-    Resampler<FmDrumCore::numVoices> resampler;
+    FmDrumCore core, clean;
+    ChipOutput<FmDrumCore::numVoices> output;
 };
 
 struct RhythmicDrumParams
@@ -133,12 +136,13 @@ struct RhythmicDrumParams
 class RhythmicDrumSynth : public DrumSynth<RhythmicDrumSynth, RhythmicDrumParams, 5, RhythmicDrumParams::numFx, 2>
 {
 public:
-    void resetSources() { analog.prepare (rate); chip.reset(); resampler.reset(); }
+    void resetSources() { analog.prepare (rate); chip.reset(); output.reset(); }
     void updateSources()
     {
         analog.update (params.analog);
         chip.setDacBits (params.dacBits);
-        resampler.configure (Ym2163::nativeRate * clockRatio(), rate, (ResampleMode) params.shape.resampleMode, params.shape.leak);
+        if (output.configure (Ym2163::nativeRate, rate, params.shape)) clean.reset();
+        if (output.runsClean()) clean.setDacBits (params.dacBits);
         const auto gain = [] (float db) { return db <= -59.9f ? 0.0f : std::pow (10.0f, db / 20.0f); };
         analogGain = gain (params.analogLevel);
         digitalGain = gain (params.digitalLevel);
@@ -146,6 +150,7 @@ public:
 
     void hit (Drum d, float velocity)
     {
+        output.rejoin (params.shape);
         int fx = 0, bit = 0;                                    // YM2163 trigger bits: kick 1, conga 2, snare 4, open 8, closed 16
         switch (d)
         {
@@ -169,6 +174,7 @@ public:
         }
         chip.setRhythmVoicing (voicing);
         chip.write (0x90, bit);
+        if (output.runsClean()) { clean.setRhythmVoicing (voicing); clean.write (0x90, bit); }
         if (bit == 0x02) congaFx = fx;                          // the chip's one conga plays all toms and the rim
         pingFx (fx, velocity);
         ping (busOf[fx], velocity);
@@ -179,7 +185,8 @@ public:
     {
         float parts[4], drums[P::numFx] {};                     // parts: kick, conga, snare, hat
         analog.next (drums);
-        resampler.next ([this] (float* f) { float pins[4] {}, d[4]; chip.step (pins, d); for (int i = 0; i < 4; ++i) f[i] = d[i]; }, parts);
+        const auto step = [] (Ym2163& c, float* f) { float pins[4] {}, d[4]; c.step (pins, d); std::copy_n (d, 4, f); };
+        output.next ([&] (float* f) { step (chip, f); }, [&] (float* f) { step (clean, f); }, parts, params.shape.crushMix);
         float digital[P::numFx] { parts[0], parts[2], 0.0f, parts[3] };
         digital[congaFx] += parts[1];
         for (int d = 0; d < P::numFx; ++d)
@@ -195,8 +202,8 @@ private:
     using P = RhythmicDrumParams;
     static constexpr int busOf[] = { 0, 1, 2, 3, 2, 2 };        // kick, snare, toms, hats; 4 is all the digital drums
     AnalogDrumEngine analog;
-    Ym2163 chip;
-    Resampler<4> resampler;
+    Ym2163 chip, clean;
+    ChipOutput<4> output;
     float analogGain = 1.0f, digitalGain = 0.0f;
     int congaFx = P::tomMidFx;
 };

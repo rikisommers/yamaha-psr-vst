@@ -55,8 +55,8 @@ public:
         burstsLeft = 0;
         fmCore.reset();
         chip.reset();
-        fmResampler.reset();
-        chipResampler.reset();
+        fmOutput.reset();
+        chipOutput.reset();
         shaper.reset();
         awake = stale = false;
         amp = 0.0f;
@@ -72,6 +72,8 @@ public:
         if (stale) clear();                                     // it was cut off mid-sound
         const float v = 1.0f - p.velocity * (1.0f - midiVelocity);
         gain = v * v;
+        fmOutput.rejoin (p.shape);
+        chipOutput.rejoin (p.shape);
         awake = true;
         age = quiet = 0;
         fade = 1.0f;
@@ -96,12 +98,14 @@ public:
             {
                 static constexpr Drum drums[] = { Drum::kick, Drum::snare, Drum::tomMid, Drum::cymbal, Drum::hatClosed };
                 fmVoice = std::max (0, fmCore.trigger (drums[p.fmType], 1.0f));
+                if (fmOutput.runsClean()) fmClean.trigger (drums[p.fmType], 1.0f);
                 break;
             }
             case PadParams::digital:
             {
                 static constexpr int bits[] = { 0x01, 0x04, 0x08 };
                 chip.write (0x90, bits[p.chipType]);
+                if (chipOutput.runsClean()) chipClean.write (0x90, bits[p.chipType]);
                 break;
             }
         }
@@ -117,9 +121,12 @@ public:
                 control (p);
                 untilControl = VoiceShaper<1>::controlBlock;
             }
-            float x = source (p) * gain, l = 0.0f, r = 0.0f;
-            const float level = std::abs (x);
-            shaper.process (&x, l, r);
+            float wet, dry, l = 0.0f, r = 0.0f;
+            source (p, wet, dry);
+            wet *= gain;
+            dry *= gain;
+            const float level = std::max (std::abs (wet), std::abs (dry));
+            shaper.process (&wet, &dry, l, r);
             advanceAmp();
             l *= amp * fade;
             left[i] += l * panLeft;
@@ -141,8 +148,7 @@ private:
     {
         shaper.control (p.shape);
         hz = std::clamp (440.0f * std::exp2 ((shaper.pitch (0) - 69.0f) / 12.0f), 8.0f, 12000.0f);
-        const double clock = std::clamp (p.shape.chipClock, 5.0f, 200.0f) * 0.01;
-        const auto mode = (ResampleMode) p.shape.resampleMode;
+        const double clock = ChipOutput<1>::clockRatio (p.shape);
         switch (p.engine)
         {
             case PadParams::analog:
@@ -164,7 +170,8 @@ private:
                 fmParams.kickFeedback = p.feedback;
                 fmCore.setClock (clock);
                 fmCore.setParams (fmParams);
-                fmResampler.configure (FmDrumCore::nativeRate * clock, rate, mode, p.shape.leak);
+                if (fmOutput.configure (FmDrumCore::nativeRate, rate, p.shape)) { fmClean.reset(); fmClean.setClock (1.0); }
+                if (fmOutput.runsClean()) fmClean.setParams (fmParams);
                 break;
             }
 
@@ -176,7 +183,12 @@ private:
                 chip.setRhythmVoicing (v);
                 chip.setRhythmPitch (v.kickHz);
                 chip.setDacBits (p.dacBits);
-                chipResampler.configure (Ym2163::nativeRate * clock, rate, mode, p.shape.leak);
+                if (chipOutput.configure (Ym2163::nativeRate, rate, p.shape)) chipClean.reset();
+                if (! chipOutput.runsClean()) break;
+                v.kickHz = v.snareHz = hz;
+                chipClean.setRhythmVoicing (v);
+                chipClean.setRhythmPitch (hz);
+                chipClean.setDacBits (p.dacBits);
                 break;
             }
         }
@@ -187,21 +199,23 @@ private:
         panRight = std::min (1.0f, 1.0f + p.pan);
     }
 
-    float source (const PadParams& p)
+    void source (const PadParams& p, float& wet, float& dry)
     {
         switch (p.engine)
         {
             case PadParams::fm:
             {
-                float out[1];
-                fmResampler.next ([this] (float* f) { float voices[FmDrumCore::numVoices] {}; fmCore.tick (voices); f[0] = voices[fmVoice]; }, out);
-                return out[0];
+                const auto tick = [this] (FmDrumCore& c, float* f) { float voices[FmDrumCore::numVoices] {}; c.tick (voices); f[0] = voices[fmVoice]; };
+                fmOutput.next ([&] (float* f) { tick (fmCore, f); }, [&] (float* f) { tick (fmClean, f); }, &wet, &dry);
+                return;
             }
             case PadParams::digital:
             {
-                float out[1];
-                chipResampler.next ([this] (float* f) { float pins[4] {}; chip.step (pins, f[0]); }, out);
-                return out[0] * 0.6f;
+                const auto tick = [] (Ym2163& c, float* f) { float pins[4] {}; c.step (pins, f[0]); };
+                chipOutput.next ([&] (float* f) { tick (chip, f); }, [&] (float* f) { tick (chipClean, f); }, &wet, &dry);
+                wet *= 0.6f;
+                dry *= 0.6f;
+                return;
             }
             default: break;
         }
@@ -210,7 +224,7 @@ private:
             untilBurst = burstGap();
             noiseVca.trigger (p.noiseLevel, --burstsLeft > 0 ? burstMs : p.noiseMs);
         }
-        return tone.next (p.click) + noiseVca.next (noise.next (noiseStep));
+        wet = dry = tone.next (p.click) + noiseVca.next (noise.next (noiseStep));
     }
 
     void advanceAmp()
@@ -228,11 +242,10 @@ private:
     AnalogDrumEngine::BridgedT tone;
     AnalogDrumEngine::NoiseVca noiseVca;
     LfsrNoise noise;
-    FmDrumCore fmCore;
+    FmDrumCore fmCore, fmClean;
     FmDrumCore::Params fmParams;
-    Ym2163 chip;
-    Resampler<1> fmResampler;
-    Resampler<1> chipResampler;
+    Ym2163 chip, chipClean;
+    ChipOutput<1> fmOutput, chipOutput;
     VoiceShaper<1> shaper;
 
     Stage stage = attack;

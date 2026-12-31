@@ -51,6 +51,87 @@ static void test (InstrumentId id, const juce::File& output)
         return m;
     };
 
+    for (auto& d : instrument.params) if (d.id.endsWith ("chipClock"))
+    {
+        psr::ShapeParams s;
+        s.chipClock = value (p, d);
+        if (std::abs (d.initial - 100.0f) < 0.01f && s.clockRatio() != 1.0) check (false, d.id + " isn't quite 100 % by default: " + juce::String (s.chipClock, 6));
+        auto* x = p.state.getParameter (d.id);
+        s.chipClock = x->convertFrom0to1 (x->convertTo0to1 (100.0f));
+        check (s.clockRatio() == 1.0, d.id + " at 100 % (" + juce::String (s.chipClock, 6) + " to the host) is the chip's normal clock");
+        break;
+    }
+
+    for (auto& d : instrument.params) if (d.id.endsWith ("crushMix"))
+    {
+        auto* x = p.state.getParameter (d.id);
+        check (x->getText (0.0f, 32) == "0 %" && x->getText (1.0f, 32) == "100 %" && std::abs (x->getValueForText ("25") - 0.25f) < 1e-4f, d.id + " reads 0 % to 100 %, and can be typed that way");
+        break;
+    }
+
+    if (instrument.indexOf ("lfo2Target") >= 0)                 // the LFO graphs: fixed length, one wave per cycle
+    {
+        for (auto& column : instrument.columns) for (auto& row : column.advanced) for (auto& panel : row)
+            if (panel.ids.contains ("lfo2Rate"))
+                for (float rate : { 0.02f, 0.5f, 5.0f, 60.0f })
+                {
+                    const auto view = panel.graph ([&] (const juce::String& param)
+                    { return param == "lfo2Target" ? 5.0f : param == "lfo2Rate" ? rate : param == "lfo2Amount" ? 0.5f : param == "lfo2Shape" ? 0.0f : instrument.params[(size_t) instrument.indexOf (param)].initial; });
+                    int dips = 0;
+                    const auto& c = view.curve.points;
+                    for (size_t i = 1; i + 1 < c.size(); ++i) dips += c[i].level < c[i - 1].level && c[i].level <= c[i + 1].level;
+                    check (view.why.isEmpty() && view.curve.end() == 4.0f && dips == juce::roundToInt (4.0f * rate), "LFO graph at " + juce::String (rate) + " Hz: " + juce::String (dips) + " waves in 4 s");
+                }
+    }
+
+    // Each LFO on each target, set the way a host does it: the sound changes, and the target's knob is told where it is.
+    if (instrument.indexOf ("lfo2Target") >= 0)
+    {
+        static const char* targets[] = { "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits" };
+        using Settings = std::vector<std::pair<juce::String, float>>;
+        const auto listen = [&] (const Settings& settings, const juce::String& watch, float& low, float& high)     // a new plugin every time, so that nothing is left over
+        {
+            PsrProcessor fresh (id);
+            fresh.prepareToPlay (48000, 512);
+            const auto read = [&] (const juce::String& param) { return fresh.state.getRawParameterValue (param)->load(); };
+            for (auto& [param, v] : settings) { auto* x = fresh.state.getParameter (param); x->setValueNotifyingHost (x->convertTo0to1 (v)); }
+            low = 1e9f; high = -1e9f;
+            std::vector<float> out;
+            juce::AudioBuffer<float> block (2, 512);
+            for (int i = 0; i < 60; ++i)
+            {
+                auto midi = i == 0 ? notes (true) : juce::MidiBuffer();
+                fresh.processBlock (block, midi);
+                out.insert (out.end(), block.getReadPointer (0), block.getReadPointer (0) + 512);
+                if (const auto at = fresh.instrument->live (watch, read)) { low = juce::jmin (low, *at); high = juce::jmax (high, *at); }
+            }
+            return out;
+        };
+        for (const juce::String lfo : { "lfo2", "lfo3" })
+        {
+            juce::String report;
+            bool all = true;
+            for (int t = 0; t < 6; ++t)
+            {
+                Settings settings { { lfo + "Rate", 4.0f } };
+                if (t == 0 || t == 3) settings.push_back ({ "crushRate", 6000.0f });        // something to mix in, or to make unsteady
+                float low, high;
+                const auto still = listen (settings, targets[t], low, high);
+                all = all && high < low && still == listen (settings, targets[t], low, high);       // no marker until the LFO is on it; and it repeats
+                settings.push_back ({ lfo + "Target", (float) (t + 1) });
+                settings.push_back ({ lfo + "Amount", t == 2 ? 1.0f : t == 5 ? 0.8f : 0.5f });         // Leak is subtle, and so are the first few bits
+                const auto moved = listen (settings, targets[t], low, high);
+                double change = 0, sum = 0;
+                for (size_t i = 0; i < still.size(); ++i) { change += juce::square (moved[i] - still[i]); sum += juce::square (still[i]); }
+                const auto& d = instrument.params[(size_t) instrument.indexOf (targets[t])];
+                const double db = 10 * std::log10 (change / sum + 1e-12);
+                report << " " << d.label << " " << d.text (low) << " to " << d.text (high) << " (" << juce::roundToInt (db) << " dB)";
+                all = all && db > -45 && high - low > 0.2f * (d.id == "chipClock" ? 100.0f : d.max - d.min);
+            }
+            check (all, lfo + " moves and changes the sound of:" + report);
+        }
+    }
+
     bool complete = true;
     juce::StringArray shown;
     for (auto& column : instrument.columns)
@@ -360,7 +441,8 @@ static void test (InstrumentId id, const juce::File& output)
     check (valuesShown, "main knobs show their values");
 
     bool hidden = true;
-    bool opens = true;
+    bool opens = true, graphsOk = true;
+    int graphs = 0;
     for (size_t i = 0; i < instrument.columns.size(); ++i)
     {
         const auto& column = instrument.columns[i];
@@ -371,10 +453,34 @@ static void test (InstrumentId id, const juce::File& output)
         edit->onClick();
         for (auto* k : knobs()) if (! mainKnobs.contains (k)) hidden = hidden && k->getTextBoxPosition() == juce::Slider::NoTextBox && tipsOk (k);
         const bool grew = knobs().size() > closedKnobs && editor->getHeight() * width > closedHeight * editor->getWidth() && edit->getToggleState();
+        for (auto& row : column.advanced) for (auto& panel : row)           // each envelope on show has its graph
+        {
+            if (! panel.graph || (panel.engine >= 0 && panel.engine != juce::roundToInt (p.padValue ((int) i, "engine")))) continue;
+            const std::function<juce::Component* (juce::Component&)> graph = [&] (juce::Component& c) -> juce::Component*
+            {
+                if (c.getTitle() == panel.title + " graph") return &c;
+                for (auto* child : c.getChildren()) if (auto* found = graph (*child)) return found;
+                return nullptr;
+            };
+            auto* g = graph (*editor);
+            ++graphs;
+            if (g == nullptr || g->getWidth() < 80 || g->getHeight() < 40) { std::cout << "      no graph: " << column.title << " " << panel.title << std::endl; graphsOk = false; }
+        }
         if (! grew) std::cout << "      " << column.title << std::endl;
         opens = opens && grew;
         if (instrument.pads == 0 || i < 3 || (int) i >= instrument.pads) snapshot ("-edit-" + column.title.replaceCharacter (' ', '-'));
+        if (output.isDirectory() && column.title == "MASTER")   // and with the LFOs at work
+        {
+            const std::pair<const char*, float> busy[] = { { "lfo2Target", 5 }, { "lfo2Rate", 0.5f }, { "lfo2Amount", 0.8f }, { "lfo3Target", 6 }, { "lfo3Rate", 5 }, { "lfo3Shape", 5 }, { "lfo3Amount", 0.6f } };
+            std::vector<float> before;
+            for (auto& [param, v] : busy) { before.push_back (p.state.getRawParameterValue (param)->load()); set (param, v); }
+            run (notes (true), 40);
+            for (int click = 0; click < 2; ++click) find (*editor, "Edit MASTER")->onClick();
+            snapshot ("-lfos");
+            for (size_t n = 0; n < before.size(); ++n) set (busy[n].first, before[n]);
+        }
     }
+    check (graphsOk && graphs > 0, juce::String (graphs) + " envelope graphs are shown");
     check (hidden, "advanced knobs show theirs in the tooltip");
     check (opens, "every Edit button opens its own controls");
     if (auto* last = find (*editor, "Edit " + instrument.columns[(size_t) p.editedColumn()].title)) last->onClick();

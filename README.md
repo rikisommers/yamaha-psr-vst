@@ -15,6 +15,8 @@ All of them answer on every MIDI channel.
 
 Each drum, pad, operator or section is a narrow column with its main controls. Row names are in the key at the left where the columns share them. **Edit** at the foot of a column opens its envelope, effects and other advanced controls below; click it again to close them. Effects that act on the whole plugin are under **Master** or **All Drums**.
 
+Every amp, filter and mix envelope has a graph beside its knobs. It is drawn to time, with the length at the right and a dashed line where the key is let go; FM ones are for middle C, 48 dB from top to bottom. A dimmed graph means the envelope has no effect yet, and an upside-down one that Env Amt is negative. The graphs of LFO 2 and 3 always show 4 seconds of the control they move, over its whole range, so faster rates show more waves.
+
 Hover over a control for its name, value and an explanation. Main knobs show their value; click it to type one. Double-click a knob to reset it.
 
 ## Patches
@@ -46,8 +48,9 @@ Signal path per voice: chip > output conversion > crusher > filter > tremolo. Th
 - **Output**: Clean, Linear or Stepped conversion to your sample rate. **Leak** blends aliasing into Clean.
 - **Crush Rate / Pre-filter / Bits / Jitter**: a second, low-quality converter.
 - **Overflow + Drive**: clip, wrap or fold at full scale.
-- **Mix**: plain against crushed.
-- **Aliasing Mix Envelope** (PSR YM3806): moves Mix on every key press. **Env Amt** is how far, up or down. **Smooth** makes Mix glide, for automation too; off, it moves in small steps.
+- **Mix**: how much of all the above you hear. 0 % is the clean sound, whatever else is set, and 100 % is all of it. A single drum's own crusher in the two drum machines has its own Mix, for that crusher only.
+- **LFO 2 and LFO 3** (PSR YM2413, PSR YM3806, Rhythmic 6), with a dot on the target's knob showing where it is now: each moves Mix, Crush Rate, Bits, Chip Clock, Leak or Jitter. With Mix as the target, the aliasing swings between none and whatever Mix is set to; Crush Rate and Bits go from their knob's setting towards the most crushed; the others travel between their knob's setting and that plus **Amount**. A negative Amount turns the swing upside down.
+- **Aliasing Mix Envelope** (PSR YM3806): shapes the aliasing on every key press. Mix is the most it reaches; at 0 % there is none. **Env Amt** is how much of that follows the envelope, and below 0 the envelope takes aliasing away instead. **Smooth** makes Mix glide, for automation too; off, it moves in small steps.
 
 The filter comes after all of this, so it can tame what the aliasing adds. Output is soft-limited just below full scale.
 

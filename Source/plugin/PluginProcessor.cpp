@@ -55,7 +55,7 @@ static juce::AudioProcessorValueTreeState::ParameterLayout createLayout (const I
                     .withValueFromStringFunction ([d] (const juce::String& t)
                     {
                         if (t.trim().equalsIgnoreCase ("off")) return d.off == ParamDef::atMax ? d.max : d.min;
-                        return t.getFloatValue() * (d.unit == " Hz" && t.containsIgnoreCase ("k") ? 1000.0f : 1.0f);
+                        return t.getFloatValue() * (d.percent ? 0.01f : d.unit == " Hz" && t.containsIgnoreCase ("k") ? 1000.0f : 1.0f);
                     })));
                 break;
             }

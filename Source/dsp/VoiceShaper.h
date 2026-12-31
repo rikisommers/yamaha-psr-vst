@@ -40,9 +40,29 @@ struct ShapeParams
     float crushJitter = 0.0f, driveDb = 0.0f, crushMix = 1.0f;
     enum Overflow { none, clip, wrap, fold };
     int overflow = none;
-    float mixEnv = 0.0f;                        // -1 to 1, added to crushMix by its own envelope on every note
+    float mixEnv = 0.0f;                        // how much of crushMix its envelope controls: 1 all of it, -1 all of it upside down
     float mixAttackMs = 1.0f, mixDecayMs = 300.0f, mixSustain = 0.0f, mixReleaseMs = 200.0f;
     bool mixSmooth = false;                     // off: mix moves in steps of one control block
+    float bitsLost = 0.0f;                      // taken off crushBits by the LFOs below, in fractions too
+    // Two more LFOs, for the aliasing controls. They add between nothing and 'amount',
+    // except that for mix they work like its envelope: crushMix is always the most there can be, and 0 is none.
+    // For the crusher's rate and bits a positive amount means more crushing, so a lower number; 1 is the whole range.
+    struct AliasLfo
+    {
+        enum Target { none, mix, clock, leak, jitter, crushRate, crushBits };
+        int target = none, shape = triangle;
+        float rate = 1.0f, amount = 0.5f;
+        bool sync = true;
+    };
+    std::array<AliasLfo, 2> aliasLfos;
+
+    // Hosts keep parameters as fractions of their range, so 100 % can come back as 99.99999.
+    double clockRatio() const { return std::abs (chipClock - 100.0f) < 0.01f ? 1.0 : std::clamp (chipClock, 5.0f, 200.0f) * 0.01; }
+    static float share (float amount, float wave) { return 1.0f - std::max (0.0f, amount) + amount * wave; }     // of crushMix; wave 0-1
+    bool moves (int target) const { return aliasLfos[0].target == target || aliasLfos[1].target == target; }
+    // Mix blends towards the clean sound, and at another chip clock that takes a second chip. This says when to run it:
+    // early, because it can't join a note halfway without a new attack.
+    bool needsCleanChip() const { return clockRatio() != 1.0 || crushMix < 1.0f || mixEnv != 0.0f || moves (AliasLfo::clock) || moves (AliasLfo::mix); }
 };
 
 // Transparent below 0.8, then rounds off: experiments shouldn't hurt anyone's ears.
@@ -53,6 +73,110 @@ inline float protect (float x)
     const float y = 0.8f + 0.2f * (1.0f - std::exp (-(a - 0.8f) * 5.0f));
     return x < 0.0f ? -y : y;
 }
+
+inline float lfoValue (int shape, float p, float held)          // -1 to 1
+{
+    switch (shape)
+    {
+        case ShapeParams::sine:   return std::sin (2.0f * kPi * p);
+        case ShapeParams::saw:    return 1.0f - 2.0f * p;
+        case ShapeParams::ramp:   return 2.0f * p - 1.0f;
+        case ShapeParams::square: return p < 0.5f ? 1.0f : -1.0f;
+        case ShapeParams::random: return held;
+        default:                  return p < 0.25f ? 4.0f * p : p < 0.75f ? 2.0f - 4.0f * p : 4.0f * p - 4.0f;
+    }
+}
+
+// The aliasing LFOs, shared by all voices. Triangle and sine set out from the knob's own value.
+class AliasModulation
+{
+public:
+    void reset() { *this = {}; }
+    void noteOn (const ShapeParams& p) { for (size_t i = 0; i < 2; ++i) if (p.aliasLfos[i].sync) phase[i] = 0.0f; }
+    ShapeParams apply (ShapeParams p, float ms)
+    {
+        const auto lfos = p.aliasLfos;
+        for (size_t i = 0; i < 2; ++i)
+        {
+            const auto& o = lfos[i];
+            const float add = offset (o, phase[i], held[i]);
+            switch (o.target)
+            {
+                case ShapeParams::AliasLfo::mix:    p.crushMix *= 1.0f - std::max (0.0f, o.amount) + add; break;
+                case ShapeParams::AliasLfo::clock:  p.chipClock = std::clamp (p.chipClock + 100.0f * add, 5.0f, 200.0f); break;
+                case ShapeParams::AliasLfo::leak:   p.leak = std::clamp (p.leak + add, 0.0f, 1.0f); break;
+                case ShapeParams::AliasLfo::jitter: p.crushJitter = std::clamp (p.crushJitter + add, 0.0f, 1.0f); break;
+                case ShapeParams::AliasLfo::crushRate:  p.crushRate = std::clamp (p.crushRate * std::pow (0.01f, add), 500.0f, 50000.0f); break;
+                case ShapeParams::AliasLfo::crushBits:   p.bitsLost += 15.0f * add; break;
+                default: break;
+            }
+            if ((phase[i] += o.rate * ms * 0.001f) >= 1.0f)
+            {
+                phase[i] -= std::floor (phase[i]);
+                random = random * 1664525u + 1013904223u;
+                held[i] = (float) (random >> 16) / 32767.5f - 1.0f;
+            }
+        }
+        return p;
+    }
+    // From 0 to 'amount'.
+    static float offset (const ShapeParams::AliasLfo& o, float phase, float held)
+    {
+        const float at = o.shape == ShapeParams::triangle || o.shape == ShapeParams::sine ? phase + 0.75f : phase;
+        return o.amount * (0.5f + 0.5f * lfoValue (o.shape, at - std::floor (at), held));
+    }
+private:
+    std::array<float, 2> phase {}, held {};
+    uint32_t random = 0x7654321u;
+};
+
+// The output of a chip with all its aliasing, and beside it the same notes without any.
+template <int N>
+class ChipOutput
+{
+public:
+    void reset() { aliased.reset(); plain.reset(); twin = apart = false; }
+
+    // True when the clean chip has to be started, with whatever notes are being held.
+    bool configure (double nativeRate, double rate, const ShapeParams& s)
+    {
+        const double clock = clockRatio (s);
+        aliased.configure (nativeRate, clock, rate, (ResampleMode) s.resampleMode, s.leak);
+        plain.configure (nativeRate, 1.0, rate, ResampleMode::clean, 0.0f);
+        const bool was = twin;
+        if (! apart && clock != 1.0) { apart = true; plain.follow (aliased); }
+        twin = apart || s.needsCleanChip();
+        differs = apart || s.resampleMode != 0 || s.leak > 0.0f;
+        return twin && ! was;
+    }
+    static double clockRatio (const ShapeParams& s) { return s.clockRatio(); }
+    bool runsClean() const { return twin; }
+    // Before a fresh note: if the clock is back to normal, one chip will do for both again, exactly in step.
+    void rejoin (const ShapeParams& s) { if (s.clockRatio() == 1.0 && ! s.moves (ShapeParams::AliasLfo::clock)) apart = false; }
+
+    // Both ticks add one native-rate sample to each channel of a zeroed frame.
+    template <typename Tick, typename CleanTick>
+    void next (Tick&& tick, CleanTick&& cleanTick, float* wet, float* dry)
+    {
+        const bool idle = twin && ! apart;                      // at the same clock both chips would say the same
+        aliased.next ([&] (float* f) { tick (f); if (idle) { float unused[N] {}; cleanTick (unused); } }, wet);
+        if (apart)        plain.next (cleanTick, dry);
+        else if (differs) plain.read (aliased, dry);
+        else              std::copy_n (wet, N, dry);
+    }
+    // The same, already mixed.
+    template <typename Tick, typename CleanTick>
+    void next (Tick&& tick, CleanTick&& cleanTick, float* out, float mix)
+    {
+        float dry[N];
+        next (tick, cleanTick, out, dry);
+        if (differs) for (int i = 0; i < N; ++i) out[i] = dry[i] + mix * (out[i] - dry[i]);
+    }
+
+private:
+    Resampler<N> aliased, plain;
+    bool twin = false, apart = false, differs = false;
+};
 
 template <int N>
 class VoiceShaper
@@ -108,7 +232,8 @@ public:
         if (gain < 0.0f) gain = targetGain;
         drive = p.overflow == ShapeParams::none ? 1.0f : std::pow (10.0f, p.driveDb / 20.0f);
         crushStep = p.crushRate >= 49999.0f ? 2.0f : std::min (1.0f, p.crushRate / rate);
-        quantiseSteps = p.crushBits >= 16 ? 0.0f : (float) (1 << (p.crushBits - 1));
+        const float bits = std::max (1.0f, (float) p.crushBits - p.bitsLost);
+        quantiseSteps = bits >= 16.0f ? 0.0f : std::exp2 (bits - 1.0f);
         prefilterCoeff = 1.0f - std::exp (-2.0f * kPi * 0.4f * std::min (1.0f, crushStep));
 
         for (int v = 0; v < N; ++v)
@@ -120,7 +245,7 @@ public:
 
             advance (s.stage, s.env, ms / std::max (0.1f, p.attackMs), p.sustain, decayStep, releaseStep);
             advance (s.mixStage, s.mixEnv, ms / std::max (0.1f, p.mixAttackMs), p.mixSustain, mixDecayStep, mixReleaseStep);
-            s.mixTarget = std::clamp (p.crushMix + p.mixEnv * s.mixEnv, 0.0f, 1.0f);
+            s.mixTarget = std::clamp (p.crushMix * ShapeParams::share (p.mixEnv, s.mixEnv), 0.0f, 1.0f);
             if (! p.mixSmooth || s.mix < 0.0f) s.mix = s.mixTarget;
 
             s.lfoPhase += p.lfoRate * ms * 0.001f;
@@ -131,7 +256,7 @@ public:
                 s.held = linked && v > 0 ? voices[0].held : (float) (random >> 16) / 32767.5f - 1.0f;
             }
             const float fade = p.lfoDelayMs < 1.0f ? 1.0f : std::clamp (s.age / p.lfoDelayMs - 1.0f, 0.0f, 1.0f);
-            const float raw = lfoValue (p.lfoShape, s), lfo = raw * fade;
+            const float raw = lfoValue (p.lfoShape, s.lfoPhase, s.held), lfo = raw * fade;
 
             s.pitch = s.note + s.glide + (float) (12 * p.octave + p.semitone) + p.fine * 0.01f + bend * (float) p.bendRange
                     + s.pitchEnv * p.pitchEnv + lfo * p.lfoPitch + raw * wheel * 0.5f;
@@ -155,16 +280,18 @@ public:
         mixSmooth = p.mixSmooth;
     }
 
+    float mix (int v) const { return std::max (0.0f, voices[(size_t) v].mixTarget); }
     float pitch (int v) const { return voices[(size_t) v].pitch; }      // MIDI note number, all modulation applied
 
-    void process (const float* in, float& left, float& right)
+    // 'dry' is what Mix at 0 gives, and 'wet' goes through the converter.
+    void process (const float* wet, const float* dry, float& left, float& right)
     {
         const bool sample = crushClock();
         float l = 0.0f, r = 0.0f;
         for (int v = 0; v < N; ++v)
         {
             auto& s = voices[(size_t) v];
-            const float x = shape (s, in[v], sample);
+            const float x = shape (s, wet[v], dry[v], sample);
             l += x * s.left;
             r += x * s.right;
         }
@@ -177,7 +304,7 @@ public:
     void insert (float* x)
     {
         const bool sample = crushClock();
-        for (int v = 0; v < N; ++v) x[v] = shape (voices[(size_t) v], x[v], sample);
+        for (int v = 0; v < N; ++v) x[v] = shape (voices[(size_t) v], x[v], x[v], sample);
     }
 
 private:
@@ -211,7 +338,7 @@ private:
         return true;
     }
 
-    float shape (Voice& s, float x, bool sample)
+    float shape (Voice& s, float x, float dry, bool sample)
     {
         constexpr float smooth = 1.0f / controlBlock;
         if (prefilter)
@@ -221,26 +348,12 @@ private:
         }
         if (sample) s.crushed = convert (prefilter ? s.pre2 : x);
         if (mixSmooth) s.mix += (s.mixTarget - s.mix) * smooth;
-        x += s.mix * (s.crushed - x);
+        x = dry + s.mix * (s.crushed - dry);
 
         s.g += (s.gTarget - s.g) * smooth;
         s.amp += (s.ampTarget - s.amp) * smooth;
         if (filterType != ShapeParams::off) x = filter (s, x);
         return x * s.amp;
-    }
-
-    static float lfoValue (int shape, const Voice& s)
-    {
-        const float p = s.lfoPhase;
-        switch (shape)
-        {
-            case ShapeParams::sine:   return std::sin (2.0f * kPi * p);
-            case ShapeParams::saw:    return 1.0f - 2.0f * p;
-            case ShapeParams::ramp:   return 2.0f * p - 1.0f;
-            case ShapeParams::square: return p < 0.5f ? 1.0f : -1.0f;
-            case ShapeParams::random: return s.held;
-            default:                  return p < 0.25f ? 4.0f * p : p < 0.75f ? 2.0f - 4.0f * p : 4.0f * p - 4.0f;
-        }
     }
 
     float convert (float x) const

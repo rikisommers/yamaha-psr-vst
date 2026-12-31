@@ -91,8 +91,10 @@ I measured single notes from Legowelt's DX-FILES pack (Yamaha 4-operator synths 
 
 In MASTER, open **Edit**:
 
-- **Crushed attack**: Crush Rate 5 kHz, Mix 0, then in the mix envelope Env Amt 1, Decay 250 ms, Sustain 0. Each key starts gritty and clears.
-- **Slow rust**: Crush Rate 7 kHz, Mix 0, Env Amt 0.8, Attack 2500 ms, Sustain 1, **Smooth** on. Held notes decay into aliasing.
+- **Crushed attack**: Crush Rate 5 kHz, Mix 100 %, then in the mix envelope Env Amt 100 %, Decay 250 ms, Sustain 0. Each key starts gritty and clears.
+- **Slow rust**: Crush Rate 7 kHz, Mix 80 %, Env Amt 100 %, Attack 2500 ms, Sustain 100 %, **Smooth** on. Held notes decay into aliasing.
+- **Crush sweep**: LFO 2 with Target Crush Rate, Rate 0.5 Hz, Amount 60 %. Add LFO 3 on Bits with Shape Random for a broken sampler.
+- **Breathing aliasing**: Chip Clock 25 %, Mix 100 %, then LFO 2 with Target Mix, Rate 0.3 Hz, Amount 100 %. The clean sound turns into the aliased one and back.
 - **By hand**: leave Env Amt at 0 and automate **Crush Mix** in your DAW. Turn **Smooth** on if you don't want to hear the steps.
 
 These two are the factory patches *Alias: Crushed Attack* and *Alias: Rusting Strings*.

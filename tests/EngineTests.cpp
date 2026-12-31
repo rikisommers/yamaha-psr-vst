@@ -3,6 +3,7 @@
 #include "../Source/dsp/DrumDesigner.h"
 #include "../Source/dsp/DrumSynths.h"
 #include "../Source/dsp/DsgCore.h"
+#include "../Source/dsp/EnvelopeCurve.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -123,6 +124,228 @@ static void aliasing (const char* name, const typename Synth::Params& base, int 
     check (clean < -45 && stepped > clean + 6 && leak > clean + 3 && crushed > clean + 20 && soft < crushed, text);
 }
 
+// Mix at 0 is the clean sound whatever else is set, in every engine, and can be moved during a note.
+static void mixCoversEverything()
+{
+    using Edit = void (*) (ShapeParams&);
+    static constexpr std::pair<const char*, Edit> settings[] = {
+        { "Chip Clock", [] (ShapeParams& s) { s.chipClock = 23; } }, { "Linear", [] (ShapeParams& s) { s.resampleMode = 1; } }, { "Stepped", [] (ShapeParams& s) { s.resampleMode = 2; } },
+        { "Leak", [] (ShapeParams& s) { s.leak = 1; } }, { "Crush Rate", [] (ShapeParams& s) { s.crushRate = 5000; s.crushJitter = 0.5f; } }, { "Overflow", [] (ShapeParams& s) { s.overflow = 2; s.driveDb = 20; } },
+        { "all at once", [] (ShapeParams& s) { s.chipClock = 40; s.resampleMode = 2; s.crushRate = 7000; s.crushBits = 6; s.overflow = 3; s.driveDb = 12; } } };
+    const auto level = [] (const std::vector<float>& a, const std::vector<float>& b)       // of the difference
+    { std::vector<float> d; for (size_t i = 0; i < a.size(); ++i) d.push_back (a[i] - b[i]); return 20 * std::log10 (rms (d) / rms (a) + 1e-9f); };
+
+    const auto each = [&] (const char* engine, auto rig, auto params, auto shapeOf, int note)
+    {
+        using R = decltype (rig);
+        float quietest = 100, loudest = -200;
+        for (auto& [name, edit] : settings)
+        {
+            auto wet = params;
+            edit (shapeOf (wet));
+            auto dry = wet;
+            shapeOf (dry).crushMix = 0;
+            const auto play = [&] (const auto& p) { auto r = std::make_unique<R> (p); r->midi (0x90, note, 110); return r->run (0.4); };
+            const auto clean = play (params);
+            quietest = std::min (quietest, level (clean, play (wet)));
+            loudest = std::max (loudest, level (clean, play (dry)));
+        }
+        std::snprintf (text, sizeof text, "%s: every aliasing control changes the sound (%.0f dB or more), and Mix 0 undoes it (%.0f dB)", engine, quietest, loudest);
+        check (quietest > -60 && loudest < -90, text);
+    };
+    const auto whole = [] (auto& p) -> ShapeParams& { return p.shape; };
+    const auto pad = [] (DrumDesigner::Params& p) -> ShapeParams& { return p.pads[0].shape; };
+    { Opq::Params p; p.patch = opqPresets[0].patch; each ("YM3806", Rig<Opq> (p), p, whole, 60); }
+    { Opll::Params p; each ("YM2413", Rig<Opll> (p), p, whole, 60); }
+    { Dsg::Params p; each ("Rhythmic 6", Rig<Dsg> (p), p, whole, 60); }
+    { FmDrumParams p; each ("FM drums", Rig<FmDrumSynth> (p), p, whole, 36); }
+    { RhythmicDrumParams p; p.analogLevel = -60; p.digitalLevel = 0; each ("Rhythmic 6 digital drums", Rig<RhythmicDrumSynth> (p), p, whole, 36); }
+    for (int engine : { PadParams::fm, PadParams::digital })
+    {
+        DrumDesigner::Params p;
+        for (auto& x : p.pads) x.on = false;
+        p.pads[0].on = true; p.pads[0].note = 36; p.pads[0].engine = engine; p.pads[0].tune = 200; p.pads[0].shape.level = -6;
+        each (engine == PadParams::fm ? "Drum Designer FM pad" : "Drum Designer digital pad", Rig<DrumDesigner> (p), p, pad, 36);
+    }
+
+    // The knob is the most there can be: at 0 the envelope and LFOs bring nothing in, and at 1 they need no room made for them.
+    {
+        Opq::Params plain, mod;
+        plain.patch = mod.patch = opqPresets[0].patch;
+        float most = -200, least = 100;
+        for (float amount : { -1.0f, -0.5f, 0.5f, 1.0f }) for (int how = 0; how < 3; ++how) for (float knob : { 0.0f, 1.0f })
+        {
+            mod.shape = plain.shape;
+            mod.shape.chipClock = 25; mod.shape.crushRate = 6000; mod.shape.crushMix = knob;
+            if (how != 1) { mod.shape.mixEnv = amount; mod.shape.mixSustain = 0.5f; }
+            if (how != 0) { auto& o = mod.shape.aliasLfos[0]; o.target = ShapeParams::AliasLfo::mix; o.amount = amount; o.rate = 5; }
+            Rig<Opq> a (plain), b (mod);
+            for (auto* r : { &a, &b }) r->midi (0x90, 60, 110);
+            const float d = level (a.run (0.4), b.run (0.4));
+            if (knob == 0.0f) most = std::max (most, d); else least = std::min (least, d);
+        }
+        std::snprintf (text, sizeof text, "with any envelope or LFO, Mix 0 has no effect (%.0f dB) and Mix 1 does (%.0f dB or more)", most, least);
+        check (most < -90 && least > -30, text);
+    }
+
+    // Turned down in the middle of a note: what's left must be the note as it would have been, not a new attack.
+    Opq::Params p, wet;
+    p.patch = wet.patch = opqPresets[0].patch;
+    for (auto& [name, edit] : settings)
+    {
+        wet.shape = p.shape;
+        edit (wet.shape);
+        if (wet.shape.chipClock != 100.0f) continue;            // two chips never run in step
+        Rig<Opq> a (p), b (wet);
+        for (auto* r : { &a, &b }) { r->midi (0x90, 60, 110); r->run (0.7); }
+        wet.shape.crushMix = 0;
+        b.synth->setParams (wet);
+        a.run (0.2); b.run (0.2);                               // the output's DC blocker settles
+        const auto x = a.run (0.2), y = b.run (0.2);
+        std::snprintf (text, sizeof text, "Mix turned to 0 during a note, %s: %.0f dB from clean", name, level (x, y));
+        check (level (x, y) < -60, text);
+    }
+
+    // A chip clock that was moved and put back leaves nothing behind.
+    wet.shape = p.shape;
+    wet.shape.crushRate = 5000; wet.shape.crushMix = 0.5f;
+    auto moved = wet;
+    moved.shape.chipClock = 30;
+    Rig<Opq> fresh (wet), returned (moved);
+    for (auto* r : { &fresh, &returned }) { r->midi (0x90, 60, 110); r->run (0.3); r->midi (0x80, 60, 0); r->run (4); r->synth->setParams (wet); r->run (0.01); }
+    for (auto* r : { &fresh, &returned }) r->midi (0x90, 60, 110);
+    const auto first = fresh.run (0.4), second = returned.run (0.4);
+    const float back = 20 * std::log10 (rms (second) / rms (first));
+    std::snprintf (text, sizeof text, "half-mixed sound after moving Chip Clock and putting it back: %+.2f dB", back);
+    check (std::abs (back) < 0.2f, text);
+
+    // LFO 2 and 3
+    const auto wobble = [&] (int target, float amount, Edit edit)
+    {
+        Opq::Params q;
+        q.patch = opqPresets[2].patch;
+        edit (q.shape);
+        Rig<Opq> still (q);
+        auto& o = q.shape.aliasLfos[1];
+        o.target = target; o.amount = amount; o.rate = 1; o.shape = ShapeParams::square;
+        Rig<Opq> moving (q);
+        for (auto* r : { &still, &moving }) r->midi (0x90, 60, 110);
+        const auto on = std::pair { still.run (0.49), moving.run (0.49) };
+        still.run (0.25); moving.run (0.25);
+        const auto off = std::pair { still.run (0.2), moving.run (0.2) };
+        return std::pair { level (on.first, on.second), level (off.first, off.second) };
+    };
+    const auto mix = wobble (ShapeParams::AliasLfo::mix, 1, [] (ShapeParams& s) { s.crushRate = 5000; });
+    const auto leak = wobble (ShapeParams::AliasLfo::leak, 1, [] (ShapeParams&) {});
+    const auto jitter = wobble (ShapeParams::AliasLfo::jitter, 1, [] (ShapeParams& s) { s.crushRate = 5000; });
+    const auto clock = wobble (ShapeParams::AliasLfo::clock, -0.7f, [] (ShapeParams&) {});
+    // From "Off", with nothing else set
+    const auto rate = wobble (ShapeParams::AliasLfo::crushRate, 0.5f, [] (ShapeParams&) {}), bits = wobble (ShapeParams::AliasLfo::crushBits, 0.8f, [] (ShapeParams&) {});
+    std::snprintf (text, sizeof text, "a square LFO on Crush Rate: %.0f dB of change on its high half, %.0f on its low; on Bits %.0f and %.0f", rate.first, rate.second, bits.first, bits.second);
+    check (rate.first > -30 && rate.second < -80 && bits.first > -40 && bits.second < -80, text);
+    std::snprintf (text, sizeof text, "a square LFO on Mix leaves the full effect on its high half (%.0f dB off) and takes it away on its low (%.0f dB); Leak %.0f and %.0f; Jitter %.0f; Chip Clock %.0f", mix.first, mix.second, leak.first, leak.second, jitter.first, clock.first);
+    check (mix.first < -80 && mix.second > -40 && leak.first > -60 && leak.second < -80 && jitter.first > -40 && clock.first > -40, text);
+}
+
+// The graphs' curves against the loudness of a plain sine from the chips, through a note and its release.
+static void envelopeCurves()
+{
+    const auto follow = [] (const char* name, const EnvelopeCurve& curve, double rate, auto tick, auto keyUp)
+    {
+        const double up = curve.keyUp >= 0 ? curve.keyUp : 1e9, seconds = std::min (3.0f, curve.end());
+        std::vector<float> x;
+        for (int i = 0; i < (int) (seconds * rate); ++i)
+        {
+            if (i == (int) (up * rate)) keyUp();
+            x.push_back (tick());
+        }
+        const int window = (int) (rate / 1046.5022);            // two cycles' worth of peaks at 523 Hz
+        std::vector<float> loud;
+        for (size_t i = 0; i + (size_t) window * 2 < x.size(); i += (size_t) window * 2) { float p = 0; for (int k = 0; k < window * 2; ++k) p = std::max (p, std::abs (x[i + (size_t) k])); loud.push_back (p); }
+        const float top = *std::max_element (loud.begin(), loud.end());
+        double error = 0; int count = 0;
+        for (size_t i = 0; i < loud.size(); ++i)
+        {
+            const float t = (float) (((double) i + 0.5) * window * 2 / rate), expected = curve.at (t);
+            const float got = std::clamp (1.0f + 20.0f * std::log10 (loud[i] / top + 1e-9f) / EnvelopeCurve::range, 0.0f, 1.0f);
+            if (expected < 0.15f && got < 0.15f) continue;      // the DACs' own steps get in the way down there
+            error += std::abs (got - expected) * EnvelopeCurve::range; ++count;
+        }
+        error /= std::max (1, count);
+        std::snprintf (text, sizeof text, "%s graph: %.1f dB from the chip on average over %.2f s", name, error, seconds);
+        check (count > 10 && error < 1.5, text);
+    };
+
+    const auto opq = [&] (const char* name, OpqOperator o, bool reverb, double clock)
+    {
+        OpqCore core;
+        OpqCore::Params p;
+        p.patch.algorithm = 7; p.patch.feedback = 0; p.reverb = reverb;
+        OpqOperator off; off.level = 127;
+        p.patch.ops = { off, off, off, o };
+        core.reset(); core.setClock (clock); core.setParams (p);
+        const double rate = OpqCore::nativeRate * clock;
+        core.setPitch (0, 60); core.keyOn (0, 1);
+        follow (name, opqCurve (o, reverb, clock), rate, [&] { float f[OpqCore::numVoices] {}; core.tick (f); return f[0]; }, [&] { core.keyOff (0); });
+    };
+    opq ("YM3806 piano", { 2, 0, 0, 31, 12, 6, 4, 6, 1 }, false, 1);
+    opq ("YM3806 pad", { 2, 0, 0, 12, 10, 0, 2, 4, 0 }, false, 1);
+    opq ("YM3806 with key rate 3", { 2, 0, 0, 14, 9, 5, 5, 5, 3 }, false, 1);
+    opq ("YM3806 reverb", { 2, 0, 0, 25, 14, 0, 2, 9, 0 }, true, 1);
+
+    const auto opll = [&] (const char* name, OpllEnvelope e, double clock)
+    {
+        OpllCore core;
+        OpllCore::Params p;
+        p.patch.modLevel = 63; p.patch.feedback = 0; p.patch.mod.attack = 0;
+        auto& c = p.patch.car;
+        c = {};
+        c.mult = 2; c.attack = e.attack; c.decay = e.decay; c.sustainLevel = e.sustainLevel; c.release = e.release; c.held = e.held; c.keyScaleRate = e.keyScaleRate;
+        c.halfSine = c.tremolo = c.vibrato = false; c.keyScaleLevel = 0;
+        p.sustain = e.chipSustain;
+        core.reset(); core.setClock (clock); core.setParams (p);
+        core.setPitch (0, 60); core.keyOn (0, 1);
+        follow (name, opllCurve (e, clock), OpllCore::nativeRate * clock, [&] { float f[OpllCore::numVoices] {}; core.tick (f); return f[0]; }, [&] { core.keyOff (0); });
+    };
+    opll ("YM2413 held", { 6, 6, 4, 6, true, false }, 1);
+    opll ("YM2413 percussive", { 15, 7, 3, 4, false, true }, 1);
+    opll ("YM2413 chip sustain", { 9, 5, 2, 8, true, false, true, true }, 1);
+    opll ("YM2413 at half clock", { 8, 8, 4, 7, true, false }, 0.5);
+
+    // The Rhythmic 6's are linear, so compare plain levels.
+    for (int envelope = 0; envelope < 5; ++envelope)
+        for (bool sustain : { false, true })
+        {
+            DsgCore::Params p;
+            p.envelope = envelope; p.sustain = sustain; p.attackMs = 80; p.decayMs = 300; p.sustainLevel = 0.4f; p.releaseMs = 200;
+            const auto curve = dsgCurve (p);
+            DsgCore core;
+            core.reset(); core.setClock (1); core.setParams (p); core.setPitch (0, 72); core.keyOn (0, 1);
+            const double rate = DsgCore::nativeRate;
+            const int window = (int) (rate / 261.6), total = (int) (curve.end() * rate), up = curve.keyUp < 0 ? -1 : (int) (curve.keyUp * rate);
+            std::vector<float> loud;
+            float most = 0;
+            for (int i = 0; i < total; ++i)
+            {
+                if (i == up) core.keyOff (0);
+                float f[DsgCore::numVoices] {};
+                core.tick (f);
+                most = std::max (most, std::abs (f[0]));
+                if (i % window == window - 1) { loud.push_back (most); most = 0; }
+            }
+            const float top = *std::max_element (loud.begin(), loud.end());
+            double error = 0;
+            for (size_t i = 0; i < loud.size(); ++i) error += std::abs (loud[i] / top - curve.at ((float) (((double) i + 0.5) * window / rate)));
+            error /= (double) loud.size();
+            std::snprintf (text, sizeof text, "Rhythmic 6 graph, envelope %d%s: %.1f%% from the chip on average", envelope, sustain ? " with Sustain" : "", 100 * error);
+            check (error < 0.04, text);
+        }
+
+    // The filter's, mix's and pads' run on the same arithmetic as their curves; check the landmarks.
+    const auto c = timedCurve (100, 400, 0.5f, 200);
+    check (std::abs (c.at (0.05f) - 0.5f) < 0.01f && std::abs (c.at (0.1f) - 1) < 0.01f && std::abs (c.at (0.5f) - 0.509f) < 0.01f && std::abs (c.at (c.keyUp + 0.05f) - 0.18f) < 0.02f && c.at (99) < 0.01f, "filter and mix graphs land where their times say");
+}
+
 // The mix envelope: aliasing that fades with each key press, and again on the next one.
 static void mixEnvelope()
 {
@@ -146,7 +369,7 @@ static void mixEnvelope()
         }
         return out;
     };
-    const auto falling = [] (ShapeParams& s) { s.crushRate = 5000; s.crushMix = 0; s.mixEnv = 1; s.mixDecayMs = 200; };
+    const auto falling = [] (ShapeParams& s) { s.crushRate = 5000; s.mixEnv = 1; s.mixDecayMs = 200; };
     const auto d = difference (falling), smooth = difference ([&] (ShapeParams& s) { falling (s); s.mixSmooth = true; });
     std::snprintf (text, sizeof text, "mix envelope: aliasing %.4f as a key goes down, %.6f once it has decayed, %.4f on the next key", d[0], d[1], d[2]);
     check (d[0] > 0.003f && d[1] < 0.02f * d[0] && d[2] > 0.5f * d[0], text);
@@ -512,7 +735,8 @@ int main (int argc, char** argv)
         performance<FmDrumSynth> ("FM drums", {});
         performance<RhythmicDrumSynth> ("Rhythmic drums", {});
     }
-    if (wanted ("aliasing")) mixEnvelope();
+    if (wanted ("aliasing")) { mixEnvelope(); mixCoversEverything(); }
+    if (wanted ("behaviour")) envelopeCurves();
     if (wanted ("designer")) designer();
     std::printf ("\n%d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;

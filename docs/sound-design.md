@@ -1,0 +1,98 @@
+# Making the main sound types
+
+Settings are the numbers shown on the panel. Click a value to type it; hover over an advanced knob to see its value.
+
+## FM in one minute (PSR YM3806)
+
+A **modulator** bends the shape of a **carrier**. You hear the carrier; the modulator decides its tone.
+
+| To change | Turn |
+|---|---|
+| Brightness | the modulator's **Level** |
+| How the brightness fades | the modulator's **Decay** and **Sustain** |
+| Loudness and length | the carrier's **Level**, **Decay**, **Sustain**, **Release** |
+| Character | the modulator's **Multiple** against the carrier's |
+| Bite, then noise | **Feedback** |
+
+Multiples, with the carrier at 1:
+
+- **1**: every harmonic. Bass, brass, strings.
+- **2**: odd harmonics only. Hollow: clarinet, square wave, organ.
+- **3 and up**: gaps between harmonics. Plucks, tines.
+- Carrier at **2**, modulator at an odd number such as **7**: harmonics that miss the played note. Bells.
+
+## Eight starting points
+
+1. In PSR YM3806 click **Init**. That gives Algorithm 4: operator 1 bends 2, and 3 bends 4.
+2. Turn the **Level** of operators 3 and 4 to **0**. Only one pair is left.
+3. Set operators 1 and 2 as below. **Sus Fade** is the same for both. Leave everything else.
+
+| Sound | Feedback | Op 1: Multiple | Level | Attack | Decay | Sustain | Op 2: Multiple | Attack | Decay | Sustain | Release | Sus Fade |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| **Bass** (play C1-C2) | 5 | 1 | 99 | 0 | 19 | 10 | 1 | 0 | 23 | 12 | 6 | 5 |
+| **Electric piano** | 0 | 14 | 77 | 0 | 16 | 8 | 1 | 0 | 22 | 12 | 8 | 6 |
+| **Bell** | 1 | 7 | 93 | 0 | 23 | 11 | 2 | 0 | 23 | 12 | 11 | 7 |
+| **Organ** | 0 | 2 | 87 | 0 | 31 | 15 | 1 | 3 | 31 | 15 | 3 | 0 |
+| **Pad, strings** | 4 | 1 | 95 | 18 | 26 | 13 | 1 | 19 | 27 | 14 | 10 | 0 |
+| **Brass** | 5 | 1 | 103 | 14 | 22 | 12 | 1 | 11 | 25 | 14 | 7 | 0 |
+| **Lead** | 6 | 1 | 105 | 0 | 25 | 14 | 1 | 3 | 27 | 14 | 7 | 0 |
+| **Pluck** | 3 | 3 | 95 | 0 | 15 | 7 | 1 | 0 | 19 | 10 | 7 | 9 |
+
+What makes each one work:
+
+- **Bass**: starts bright, then dulls while the note holds. For more punch, shorten operator 1's Decay.
+- **Electric piano**: a quiet, very high modulator adds the "tink", then gets out of the way.
+- **Bell**: slow decay, and overtones that don't line up with the note.
+- **Organ**: nothing decays.
+- **Pad**: both operators fade in. Swell comes from operator 2's Attack.
+- **Brass**: the tone brightens a moment after the note starts. That is operator 1's Attack being longer than operator 2's.
+- **Lead**: high Feedback. In MASTER, set **Voices** to 1; in PITCH, add some **Glide**.
+- **Pluck**: everything short.
+
+Then thicken it: raise operator 4's Level again and give it a small opposite **Detune** (for example 5 against -5), with operator 3 copying operator 1.
+
+## What the DX-FILES samples show
+
+I measured single notes from Legowelt's DX-FILES pack (Yamaha 4-operator synths and others) and searched for YM3806 settings that come close. These are now factory patches; open one to see how it is built.
+
+| Patch | Measured from | What to notice |
+|---|---|---|
+| Deep Bass | RonHardySensationBass | Rich up to the 8th harmonic and barely decays: about 5 dB in 3 seconds |
+| Solid Bass | SolidBazzz | First two harmonics about equal, the rest falling away; 9 dB down after 0.8 s |
+| Soft Tines | SoftRhodez1 | Harmonics 1, 2 and 4 lead, 3 is weak; about 20 dB down after 2.6 s |
+| Round E. Piano | LomarzOneNote | Almost only harmonics 1, 2 and 4 |
+| Swell Pad | Europapad2 | Takes half a second to rise, then slowly beats |
+| Horn Synth | BrasseyCornPadLOW | First two harmonics equal, then a long fall |
+| Hollow Bell | Bellishform1 | Odd harmonics only: a modulator at twice the carrier |
+| Metal Bell | Bellsynth1 | Harmonics 2, 3 and 7, with the played note itself missing |
+| Classic FM | ClassicDXtone | Odd harmonics lead; 12 dB down after 1 s |
+| Square Synth | SquareSynth | Harmonics 1, 2 and 4, held |
+| Space Harp | CosmoHarp2 | Harmonics 2 to 4 and 6, short; the loosest match of the set |
+
+## Drums (Drum Designer)
+
+**New Kit**, **Add Instrument**, choose **Init**, then **Edit**. All of these use the **Analog** engine.
+
+| Drum | Tune | Tone | Tone Dec | Sweep | Swp Time | Click | Noise | Noise Dec | Noise Tone |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| **Kick** | 48 Hz | 1 | 120 ms | 23 st | 40 ms | 0.3 | 0 | | |
+| **Boomy kick** | 42 Hz | 1 | 420 ms | 30 st | 60 ms | 0.25 | 0 | | |
+| **Snare** | 185 Hz | 0.8 | 45 ms | 7 st | 12 ms | 0.05 | 0.7 | 70 ms | 2.5 kHz |
+| **Low / mid / high tom** | 94 / 130 / 182 Hz | 1 | 110 ms | 4.5 st | 50 ms | 0.05 | 0 | | |
+| **Closed hat** | | 0 | | | | 0 | 0.7 | 25 ms | 6 kHz |
+| **Open hat** | | 0 | | | | 0 | 0.7 | 160 ms | 6 kHz |
+| **Clap** (Bursts 4, Filter Band, Cutoff 1.3 kHz, Reso 0.45) | | 0 | | | | 0 | 1.4 | 110 ms | 500 Hz |
+
+- A kick is mostly **Sweep**: more semitones for snap, more time for boom.
+- For grit, lower a hat's or snare's **Noise Clk** to about 5 kHz.
+- To glue a kit, use **All Pads**: Overflow **Clip**, Drive about 12 dB, then lower its Level. Each drum keeps its own Tune.
+
+## Aliasing that moves (PSR YM3806)
+
+In MASTER, open **Edit**:
+
+- **Crushed attack**: Crush Rate 5 kHz, Mix 0, then in the mix envelope Env Amt 1, Decay 250 ms, Sustain 0. Each key starts gritty and clears.
+- **Slow rust**: Crush Rate 7 kHz, Mix 0, Env Amt 0.8, Attack 2500 ms, Sustain 1, **Smooth** on. Held notes decay into aliasing.
+- **By hand**: leave Env Amt at 0 and automate **Crush Mix** in your DAW. Turn **Smooth** on if you don't want to hear the steps.
+
+These two are the factory patches *Alias: Crushed Attack* and *Alias: Rusting Strings*.

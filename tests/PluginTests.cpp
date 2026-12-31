@@ -82,6 +82,7 @@ static void test (InstrumentId id, const juce::File& output)
     if (instrument.pads > 0)
     {
         for (int i = 0; i < 2; ++i) kitTape[i].swap (tape[i]);
+        p.loadPatch (*std::find_if (instrument.factory.begin(), instrument.factory.end(), [] (auto& f) { return f.name == "Blank Kit"; }));       // nothing on All Pads
         for (auto& sound : instrument.sounds)
         {
             p.loadSound (0, sound);
@@ -238,6 +239,39 @@ static void test (InstrumentId id, const juce::File& output)
             return nullptr;
         };
         const auto question = [] { for (int i = 0; i < juce::ModalComponentManager::getInstance()->getNumModalComponents(); ++i) if (auto* w = dynamic_cast<juce::AlertWindow*> (juce::ModalComponentManager::getInstance()->getModalComponent (i))) return w; return (juce::AlertWindow*) nullptr; };
+        {
+            // All Pads: opens beneath without giving up the selected pad, and stays open while others are selected.
+            const std::function<juce::Button* (juce::Component&, const juce::String&)> titled = [&] (juce::Component& c, const juce::String& title) -> juce::Button*
+            {
+                if (auto* b = dynamic_cast<juce::Button*> (&c); b != nullptr && b->getTitle() == title) return b;
+                for (auto* child : c.getChildren()) if (auto* b = titled (*child, title)) return b;
+                return nullptr;
+            };
+            const int before = p.selected;
+            titled (*view, "Edit ALL PADS")->onClick();
+            const bool opened = p.editing && p.editingAll && p.selected == before && p.inKit (p.selected);
+            titled (*view, "C1, Toy Kick")->onClick();
+            const bool stayed = p.editingAll && p.selected == 0;
+            shoot ("Drum-Designer-all-pads.png");
+            titled (*view, "Edit PAD 1")->onClick();
+            const bool moved = p.editing && ! p.editingAll && p.selected == 0;
+            titled (*view, "Edit PAD 1")->onClick();
+            check (opened && stayed && moved && ! p.editing, "All Pads opens beside the selected pad and stays open while others are picked");
+
+            // Kits saved before All Pads existed.
+            set ("all_drive", 20.0f); set ("all_overflow", 1.0f);
+            const juce::TemporaryFile old (PsrProcessor::patchExtension);
+            p.savePatch (old.getFile());
+            auto xml = juce::parseXML (old.getFile());
+            for (auto& d : instrument.params) if (d.since == 4) xml->removeChildElement (xml->getChildByAttribute ("id", d.id), true);
+            xml->writeTo (old.getFile());
+            PsrProcessor q2 (id);
+            q2.loadPatch (*std::find_if (instrument.factory.begin(), instrument.factory.end(), [] (auto& f) { return f.name == "Alias: Driven Together"; }));
+            const bool driven = q2.state.getRawParameterValue ("all_drive")->load() > 1.0f;
+            check (driven && q2.loadPatch (old.getFile()) && q2.state.getRawParameterValue ("all_drive")->load() == 0.0f && q2.state.getRawParameterValue ("all_overflow")->load() == 0.0f, "older kits load with All Pads neutral");
+            p.selected = 0;
+            view.reset (p.createEditor());
+        }
         button (*view, "Remove")->onClick();
         check (p.padsInKit() == 6 && p.inKit (p.selected), "Remove takes out the selected instrument and selects another");
         button (*view, "Remove")->onClick(); button (*view, "Remove")->onClick();
@@ -339,11 +373,11 @@ static void test (InstrumentId id, const juce::File& output)
         const bool grew = knobs().size() > closedKnobs && editor->getHeight() * width > closedHeight * editor->getWidth() && edit->getToggleState();
         if (! grew) std::cout << "      " << column.title << std::endl;
         opens = opens && grew;
-        if (instrument.pads == 0 || i < 3) snapshot ("-edit-" + column.title.replaceCharacter (' ', '-'));
+        if (instrument.pads == 0 || i < 3 || (int) i >= instrument.pads) snapshot ("-edit-" + column.title.replaceCharacter (' ', '-'));
     }
     check (hidden, "advanced knobs show theirs in the tooltip");
     check (opens, "every Edit button opens its own controls");
-    if (auto* last = find (*editor, "Edit " + instrument.columns[(size_t) p.selected].title)) last->onClick();
+    if (auto* last = find (*editor, "Edit " + instrument.columns[(size_t) p.editedColumn()].title)) last->onClick();
     check (knobs().size() == closedKnobs && std::abs (editor->getHeight() - closedHeight) <= 1 && std::abs (editor->getWidth() - width) <= 1, "and closes them again, restoring the window size");
 
     if (instrument.pads > 0)

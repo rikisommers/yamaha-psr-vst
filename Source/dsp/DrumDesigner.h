@@ -1,5 +1,6 @@
 // Sixteen independent drum pads, any of which can be left out of the kit. Each picks one of three sources and has its own pitch sweep,
 // filter, LFO, aliasing and level:  source -> velocity -> VoiceShaper -> amp envelope -> pan.
+// The mix of all pads then goes through one more crusher, filter and LFO, so they can distort together.
 #pragma once
 #include "AnalogDrumEngine.h"
 #include "FmChips.h"
@@ -248,11 +249,26 @@ public:
     struct Params
     {
         std::array<PadParams, numPads> pads;
-        float level = 0.0f;                                     // dB
+        ShapeParams all;                                        // crusher, filter and LFO on the mix
+        float level = 0.0f;                                     // dB, after those
     };
 
-    void prepare (double sampleRate) { for (auto& pad : pads) pad.prepare (sampleRate); gain = -1.0f; }
-    void reset() { for (auto& pad : pads) pad.clear(); }
+    void prepare (double sampleRate)
+    {
+        for (auto& pad : pads) pad.prepare (sampleRate);
+        mix.link();
+        mix.prepare (sampleRate);
+        for (auto& d : dc) d.prepare (sampleRate);
+        untilControl = 0;
+        gain = -1.0f;
+    }
+    void reset()
+    {
+        for (auto& pad : pads) pad.clear();
+        mix.reset();
+        for (auto& d : dc) d.reset();
+        untilControl = 0;
+    }
     void setParams (const Params& p)
     {
         for (size_t i = 0; i < numPads; ++i) if (params.pads[i].on && ! p.pads[i].on) pads[i].choke();
@@ -264,6 +280,8 @@ public:
     {
         if ((status & 0xf0) == 0xb0 && data1 == 120) reset();
         if ((status & 0xf0) != 0x90 || data2 == 0) return;
+        const float velocity = (float) data2 / 127.0f;
+        bool any = false;
         for (int i = 0; i < numPads; ++i)                       // pads sharing a note are layers
         {
             const auto& p = params.pads[(size_t) i];
@@ -271,8 +289,10 @@ public:
             if (p.choke > 0)
                 for (int j = 0; j < numPads; ++j)
                     if (params.pads[(size_t) j].choke == p.choke && params.pads[(size_t) j].note != data1) pads[(size_t) j].choke();
-            pads[(size_t) i].hit (p, (float) data2 / 127.0f);
+            pads[(size_t) i].hit (p, velocity);
+            any = true;
         }
+        if (any) for (int side = 0; side < 2; ++side) mix.noteOn (side, 60.0f, velocity, params.all);
     }
 
     void render (float* left, float* right, int numSamples)
@@ -284,9 +304,21 @@ public:
         if (gain < 0.0f) gain = targetGain;
         for (int i = 0; i < numSamples; ++i)
         {
+            if (--untilControl <= 0)
+            {
+                mix.control (params.all);
+                untilControl = VoiceShaper<2>::controlBlock;
+            }
+            float x[2] { left[i], right[i] };
+            mix.insert (x);
+            for (size_t side = 0; side < 2; ++side)             // lopsided drums pick up an offset when driven
+            {
+                const float centred = dc[side] (x[side]);
+                if (params.all.overflow != ShapeParams::none) x[side] = centred;
+            }
             gain += (targetGain - gain) * 0.002f;
-            left[i] = protect (left[i] * gain);
-            right[i] = protect (right[i] * gain);
+            left[i] = protect (x[0] * gain);
+            right[i] = protect (x[1] * gain);
         }
     }
 
@@ -294,7 +326,10 @@ public:
 
 private:
     std::array<DrumPad, numPads> pads;
+    VoiceShaper<2> mix;                                         // left, right
+    std::array<DcBlocker, 2> dc;
     Params params;
     float gain = -1.0f, targetGain = 1.0f;
+    int untilControl = 0;
 };
 } // namespace psr

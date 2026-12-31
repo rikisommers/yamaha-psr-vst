@@ -64,6 +64,8 @@ public:
     // Editor view, kept while the window is closed
     int selected = 0;                               // column; for kits, also the pad the sound browser works on
     bool editing = false;                           // that column's advanced controls are open
+    bool editingAll = false;                        // for kits: the open ones are All Pads', while a pad stays selected
+    int editedColumn() const { return editingAll ? instrument->pads : selected; }
 
     const std::unique_ptr<Instrument> instrument;
     juce::AudioProcessorValueTreeState state;

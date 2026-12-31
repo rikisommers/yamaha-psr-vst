@@ -112,6 +112,7 @@ struct OpqPatch
 
 struct NamedOpqPatch { const char* name; OpqPatch patch; };
 extern const std::array<NamedOpqPatch, 12> opqPresets;
+extern const std::array<NamedOpqPatch, 11> opqMatchedPresets;
 
 class OpqCore
 {

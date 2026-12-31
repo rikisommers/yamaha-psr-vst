@@ -23,6 +23,8 @@ Every control is part of the patch; factory patches are ordinary starting points
 
 FM envelopes and levels use the chips' own steps, turned so that higher is longer (Attack, Decay, Release) or louder (Sustain, Level); the chips and saved patches count the other way. The filter envelope and the Rhythmic 6's ADSR use milliseconds and levels.
 
+[docs/sound-design.md](docs/sound-design.md) is a short tutorial: basses, electric pianos, bells, pads, brass, leads and drums.
+
 ## Drum machines
 
 In PSR FM Drums and Rhythmic 6 Drums, each drum has its own filter, LFO and crusher under its **Edit** button. The low, mid and high toms are separate drums. Each chip has only one tom voice, so FM or digital toms cut each other off; the analog ones overlap. **All Drums** then adds a second set over the whole kit. Chip Clock, Output and Leak are only there, because all the drums come from one chip.
@@ -33,17 +35,19 @@ In PSR FM Drums and Rhythmic 6 Drums, each drum has its own filter, LFO and crus
 - **Save Sound** stores one pad's sound in `~/Library/Audio/Presets/PSR/Drum Designer/Sounds/`; it loads onto any pad of any kit. **Save Kit** stores the whole kit.
 - Note, choke group and pan belong to the pad, so loading a sound leaves them alone.
 - Pads with the same **Note** play together, as layers. Pads in the same **Choke** group cut each other off.
+- **All Pads** is a crusher, filter and LFO on the mix of every pad, so the drums distort and crush together. Each pad keeps its own tuning and effects, which come first. **Overflow** and **Drive** are on the column, the rest under its **Edit**; **Level** comes last.
 - **Amp Decay** fades any engine out on top of its own decay; short values gate the sound.
 
 ## Aliasing
 
-Signal path per voice: chip > output conversion > crusher > filter > tremolo. The two drum machines run crusher > filter > tremolo twice: once per drum, then for all drums.
+Signal path per voice: chip > output conversion > crusher > filter > tremolo. The two drum machines and Drum Designer run crusher > filter > tremolo twice: once per drum, then for all of them.
 
 - **Chip Clock**: slows the emulated chip while keeping notes in tune, so the chip itself aliases. Envelopes slow down too, and very high notes fold down an octave.
 - **Output**: Clean, Linear or Stepped conversion to your sample rate. **Leak** blends aliasing into Clean.
 - **Crush Rate / Pre-filter / Bits / Jitter**: a second, low-quality converter.
 - **Overflow + Drive**: clip, wrap or fold at full scale.
 - **Mix**: plain against crushed.
+- **Aliasing Mix Envelope** (PSR YM3806): moves Mix on every key press. **Env Amt** is how far, up or down. **Smooth** makes Mix glide, for automation too; off, it moves in small steps.
 
 The filter comes after all of this, so it can tame what the aliasing adds. Output is soft-limited just below full scale.
 

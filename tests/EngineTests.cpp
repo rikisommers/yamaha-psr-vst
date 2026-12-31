@@ -123,6 +123,40 @@ static void aliasing (const char* name, const typename Synth::Params& base, int 
     check (clean < -45 && stepped > clean + 6 && leak > clean + 3 && crushed > clean + 20 && soft < crushed, text);
 }
 
+// The mix envelope: aliasing that fades with each key press, and again on the next one.
+static void mixEnvelope()
+{
+    auto p = Opq::Params {};
+    p.patch = opqPresets[0].patch;
+    const auto difference = [&] (auto edit)                     // from the plain sound, early in the first note, late in it, early in the second
+    {
+        auto wet = p;
+        edit (wet.shape);
+        Rig<Opq> a (p), b (wet);
+        std::array<float, 3> out {};
+        for (int part = 0; part < 4; ++part)
+        {
+            if (part % 2 == 0) for (auto* r : { &a, &b }) { r->midi (0x80, 60, 0); r->midi (0x90, 60, 110); }
+            auto x = a.run (part % 2 ? 0.5 : 0.04);
+            const auto y = b.run (part % 2 ? 0.5 : 0.04);
+            const size_t from = part % 2 ? x.size() * 3 / 4 : 0;
+            std::vector<float> d;
+            for (size_t i = from; i < x.size(); ++i) d.push_back (y[i] - x[i]);
+            if (part < 3) out[(size_t) part] = rms (d);
+        }
+        return out;
+    };
+    const auto falling = [] (ShapeParams& s) { s.crushRate = 5000; s.crushMix = 0; s.mixEnv = 1; s.mixDecayMs = 200; };
+    const auto d = difference (falling), smooth = difference ([&] (ShapeParams& s) { falling (s); s.mixSmooth = true; });
+    std::snprintf (text, sizeof text, "mix envelope: aliasing %.4f as a key goes down, %.6f once it has decayed, %.4f on the next key", d[0], d[1], d[2]);
+    check (d[0] > 0.003f && d[1] < 0.02f * d[0] && d[2] > 0.5f * d[0], text);
+    const auto rising = difference ([] (ShapeParams& s) { s.crushRate = 5000; s.crushMix = 1; s.mixEnv = -1; s.mixDecayMs = 200; });
+    check (rising[1] > 0.0005f, "a negative amount takes the aliasing away at first, then lets it back");
+    check (smooth[0] > 0.003f && smooth != d, "smoothing changes the steps, and is off unless asked for");
+    const auto none = difference ([] (ShapeParams& s) { s.mixSmooth = true; });
+    check (none[0] == 0 && none[1] == 0, "with neutral aliasing none of this touches the sound");
+}
+
 template <typename Synth>
 static void drums (const char* kit, const typename Synth::Params& p)
 {
@@ -258,9 +292,44 @@ static void designer()
         rig.run (0.5);
         check (rig.synth->padsAwake() == 0, "finished pads stop using the processor");
     }
+    {
+        // All Pads: two tones driven together make sum and difference tones; driven one by one they don't. Each keeps its own tuning.
+        const auto play = [&] (float second, bool together, bool apart)
+        {
+            Rig<DrumDesigner> rig (one ([&] (auto& p)
+            {
+                p.level = -12;                                  // clear of the output limiter
+                p.pads[1].note = 36; p.pads[0].tune = 500; p.pads[1].tune = second;
+                for (int i = 0; i < 2; ++i) { auto& x = p.pads[(size_t) i]; x.toneMs = 3000; x.click = 0; if (apart) { x.shape.overflow = ShapeParams::clip; x.shape.driveDb = 12; } }
+                if (together) { p.all.overflow = ShapeParams::clip; p.all.driveDb = 12; }
+            }));
+            rig.midi (0x99, 36, 127);
+            rig.run (0.05);
+            return rig.run (0.3);
+        };
+        const auto db = [] (const std::vector<float>& x, double hz) { return 10 * std::log10 (power (x, hz, 48000) / power (x, 500, 48000) + 1e-12); };
+        const auto together = play (700, true, false), apart = play (700, false, true), retuned = play (790, true, false);
+        std::snprintf (text, sizeof text, "All Pads drive mixes the drums: difference tone %.0f dB together, %.0f dB apart", db (together, 300), db (apart, 300));
+        check (db (together, 300) > -30 && db (apart, 300) < -60, text);
+        std::snprintf (text, sizeof text, "and one can still be retuned alone: 790 Hz %.0f dB, old 700 Hz %.0f dB", db (retuned, 790), db (retuned, 700));
+        check (db (retuned, 790) > -6 && db (retuned, 700) < -50, text);
+
+        // Channels: pan survives, and a random LFO doesn't pull the two sides apart.
+        const auto sides = [&] (float pan)
+        {
+            Rig<DrumDesigner> rig (one ([&] (auto& p) { p.pads[0].tune = 300; p.pads[0].toneMs = 3000; p.pads[0].pan = pan; p.all.lfoShape = ShapeParams::random; p.all.lfoRate = 20; p.all.lfoAmp = 1; p.all.crushRate = 8000; p.all.crushJitter = 0.5f; }));
+            std::vector<float> l (24000), r (24000);
+            rig.midi (0x99, 36, 127);
+            rig.synth->render (l.data(), r.data(), 24000);
+            return std::make_pair (l, r);
+        };
+        const auto centre = sides (0), hard = sides (-1);
+        check (peak (centre.first) > 0.05f && centre.first == centre.second && peak (hard.first) > 0.05f && peak (hard.second) < 1e-6f, "All Pads effects keep each pad's place in stereo");
+    }
     for (int engine = 0; engine < 3; ++engine)
     {
         DrumDesigner::Params p;
+        p.all.filterType = ShapeParams::lowPass24; p.all.crushRate = 9000; p.all.overflow = ShapeParams::fold; p.all.driveDb = 6; p.all.lfoFilter = 1;
         for (int i = 0; i < DrumDesigner::numPads; ++i)
         {
             auto& pad = p.pads[(size_t) i];
@@ -443,6 +512,7 @@ int main (int argc, char** argv)
         performance<FmDrumSynth> ("FM drums", {});
         performance<RhythmicDrumSynth> ("Rhythmic drums", {});
     }
+    if (wanted ("aliasing")) mixEnvelope();
     if (wanted ("designer")) designer();
     std::printf ("\n%d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;

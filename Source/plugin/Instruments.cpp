@@ -160,6 +160,21 @@ public:
         return { "crushRate", "crushFilter", "crushBits", "crushJitter", "overflow", "drive", "crushMix" };
     }
 
+    // An envelope on the crusher's Mix, started by every note: a row of its own under ALIASING in the last column.
+    void addMixEnvelope()
+    {
+        const size_t first = params.size();
+        const auto shape = [] (P& x) -> auto& { return x.shape; };
+        number ("mixEnv", "Mix Envelope Amount", "Env Amt", -1, 1, 0, "", SHAPE (mixEnv), "How far each key press moves the aliasing Mix. Up: turn Mix down and the aliasing comes in with the envelope. Down: the envelope takes it away");
+        number ("mixAttack", "Mix Attack", "Attack", 0.1f, 5000, 100, " ms", SHAPE (mixAttackMs));
+        number ("mixDecay", "Mix Decay", "Decay", 5, 8000, 400, " ms", SHAPE (mixDecayMs));
+        number ("mixSustain", "Mix Sustain", "Sustain", 0, 1, 0.5f, "", SHAPE (mixSustain));
+        number ("mixRelease", "Mix Release", "Release", 5, 8000, 400, " ms", SHAPE (mixReleaseMs));
+        toggle ("mixSmooth", "Mix Smoothing", "Smooth", SHAPE (mixSmooth), "On: Mix glides, whether the envelope or automation moves it. Off: it moves in small steps, which adds some grit of its own");
+        for (size_t i = first; i < params.size(); ++i) params[i].since = 5;
+        columns.back().advanced.push_back ({ { "ALIASING MIX ENVELOPE", aliasColour, { "mixEnv", "mixAttack", "mixDecay", "mixSustain", "mixRelease", "mixSmooth" } } });
+    }
+
     // One drum's own effects, for that drum's column. They come before the ones for all drums.
     // 'from' names the drum whose effects older patches used for this one.
     void addDrumEffects (const juce::String& columnTitle, int drum, const juce::String& id, const juce::String& title, const juce::String& from = {})
@@ -329,6 +344,7 @@ std::unique_ptr<Instrument> makeYm3806()
     i->toggle ("reverb", "Chip Reverb", "Reverb", [] (P& p) -> auto& { return p.reverb; }, "The chip's pseudo-reverb: a slow tail after release");
     i->columns.push_back ({ "VOICE", { "algorithm", "feedback", "pair" }, { { { "CHIP LFO AND REVERB", fmColour, { "chipLfoRate", "chipLfoPitch", "chipLfoAmp", "reverb" } } } } });
     i->addShaping (OpqCore::numVoices, "YM3806");
+    i->addMixEnvelope();
 
     for (auto& voice : opqPresets) { auto p = i->initial; p.patch = voice.patch; i->patch (voice.name, p); }
     const auto variant = [&] (const char* name, size_t from, auto edit) { auto p = i->initial; p.patch = opqPresets[from].patch; edit (p); i->patch (name, p); };
@@ -336,6 +352,9 @@ std::unique_ptr<Instrument> makeYm3806()
     variant ("Alias: Broken E. Piano", 0, [] (P& p) { p.shape.crushRate = 6500; p.shape.crushBits = 9; p.shape.crushMix = 0.6f; });
     variant ("Alias: Folded Lead", 10, [] (P& p) { p.shape.overflow = S::fold; p.shape.driveDb = 8; p.shape.crushRate = 14000; p.shape.voices = 1; p.shape.glideMs = 80; p.shape.level = -15; });
     variant ("Fifth Stack", 1, [] (P& p) { p.pairOffset = 7; p.shape.filterType = S::lowPass12; p.shape.cutoff = 900; p.shape.filterEnv = 3; p.shape.decayMs = 600; p.shape.sustain = 0.4f; });
+    for (auto& voice : opqMatchedPresets) { auto p = i->initial; p.patch = voice.patch; if (juce::String (voice.name) == "Round E. Piano") p.shape.level = 9; i->patch (voice.name, p); }
+    variant ("Alias: Crushed Attack", 0, [] (P& p) { p.shape.crushRate = 5000; p.shape.crushBits = 8; p.shape.crushMix = 0; p.shape.mixEnv = 1; p.shape.mixDecayMs = 250; });
+    variant ("Alias: Rusting Strings", 2, [] (P& p) { p.shape.crushRate = 7000; p.shape.crushMix = 0; p.shape.mixEnv = 0.8f; p.shape.mixAttackMs = 2500; p.shape.mixSustain = 1; p.shape.mixReleaseMs = 600; p.shape.mixSmooth = true; });
     return i;
 }
 
@@ -667,7 +686,19 @@ std::unique_ptr<Instrument> makeDrumDesigner()
     }
     i->pads = numPads;
     i->number ("kitLevel", "Kit Level", "Level", -48, 12, -12, " dB", [] (P& p) -> auto& { return p.level; });
-    i->columns.push_back ({ "KIT", { "", "", "", "kitLevel" }, {} });
+    {
+        // On the mix of every pad, after each one's own tuning and effects.
+        const size_t first = i->params.size();
+        const juce::String pre = "all_", title = "All Pads ";
+        const auto shape = [] (P& p) -> auto& { return p.all; };
+        const auto own = [&pre] (juce::StringArray ids) { for (auto& id : ids) id = pre + id; return ids; };
+        const auto allFilter = own (i->addFilter (pre, title, shape, true)), allLfo = own (i->addLfo (pre, title, shape, false));
+        auto crusher = own (i->addCrusher (pre, title, shape));
+        for (auto* id : { "overflow", "drive" }) crusher.removeString (pre + id);        // these two are on the column itself
+        for (size_t k = first; k < i->params.size(); ++k) i->params[k].since = 4;
+        i->columns.push_back ({ "ALL PADS", { pre + "overflow", pre + "drive", "", "kitLevel" },
+                                { { { "ALL PADS: CRUSHER", aliasColour, crusher } }, { { "ALL PADS: FILTER", filterColour, allFilter } }, { { "ALL PADS: LFO", lfoColour, allLfo } } } });
+    }
 
     // ---- Factory sounds
     const auto sound = [&] (const char* category, const char* name, auto edit)
@@ -758,6 +789,9 @@ std::unique_ptr<Instrument> makeDrumDesigner()
     kit ("Hybrid Kit", { "Fat Kick", "FM Kick", "Long Snare", "Rim", "Hand Clap", "FM Closed Hat", "Toy Open Hat", "FM Tom Low", "Space Tom", "FM Tom High", "FM Cymbal", "FM Cowbell" });
     kit ("Alias: Broken Arcade", { "Folded Kick", "Driven Kick", "Crushed Snare", "FM Block", "Gritty Snare", "Grit Hat", "Chip Open Hat", "Laser", "Wobble", "Alias Zap", "Slow-Clock Cymbal", "Chip Conga" });
     kit ("Blank Kit",  { "Init", "Init", "Init", "Init", "Init", "Init", "Init", "Init", "Init", "Init", "Init", "Init" });
+    kit ("Alias: Driven Together", { "Fat Kick", "FM Boom", "Long Snare", "Rim", "Hand Clap", "Toy Closed Hat", "Toy Open Hat", "FM Tom Low", "FM Tom Mid", "FM Tom High", "FM Cymbal", "Chip Conga" });
+    for (auto& [id, v] : std::initializer_list<std::pair<const char*, float>> { { "all_overflow", (float) S::clip }, { "all_drive", 12.0f }, { "all_crushRate", 14000.0f }, { "all_crushBits", 8.0f }, { "kitLevel", -8.0f } })
+        i->factory.back().values[(size_t) i->indexOf (id)] = v;
     return i;
 }
 } // namespace

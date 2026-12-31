@@ -40,6 +40,9 @@ struct ShapeParams
     float crushJitter = 0.0f, driveDb = 0.0f, crushMix = 1.0f;
     enum Overflow { none, clip, wrap, fold };
     int overflow = none;
+    float mixEnv = 0.0f;                        // -1 to 1, added to crushMix by its own envelope on every note
+    float mixAttackMs = 1.0f, mixDecayMs = 300.0f, mixSustain = 0.0f, mixReleaseMs = 200.0f;
+    bool mixSmooth = false;                     // off: mix moves in steps of one control block
 };
 
 // Transparent below 0.8, then rounds off: experiments shouldn't hurt anyone's ears.
@@ -74,6 +77,7 @@ public:
         for (auto& d : dc) d.reset();
     }
 
+    void link() { linked = true; }              // voices are channels of one sound: random LFO steps move them together
     void setBend (float normalised) { bend = normalised; }
     void setWheel (float w)         { wheel = w; }
 
@@ -85,19 +89,20 @@ public:
         s.glide = p.glideMs > 0.5f && lastPitch > -999.0f ? lastPitch - note : 0.0f;
         lastPitch = note;
         s.pitchEnv = 1.0f;
-        s.stage = attack;
+        s.stage = s.mixStage = attack;
         s.age = 0.0f;
         if (p.lfoSync) s.lfoPhase = 0.0f;
     }
 
-    void noteOff (int v) { if (voices[(size_t) v].stage != idle) voices[(size_t) v].stage = release; }
+    void noteOff (int v) { if (auto& s = voices[(size_t) v]; s.stage != idle) s.stage = s.mixStage = release; }
 
     // Advances modulation by one control block.
     void control (const ShapeParams& p)
     {
         const float ms = 1000.0f * controlBlock / rate;
         const auto towards = [ms] (float timeMs) { return 1.0f - std::exp (-ms * 4.0f / std::max (0.1f, timeMs)); };
-        const float glideStep = towards (p.glideMs), pitchStep = towards (p.pitchEnvMs), decayStep = towards (p.decayMs), releaseStep = towards (p.releaseMs);
+        const float glideStep = towards (p.glideMs), pitchStep = towards (p.pitchEnvMs), decayStep = towards (p.decayMs), releaseStep = towards (p.releaseMs),
+                    mixDecayStep = towards (p.mixDecayMs), mixReleaseStep = towards (p.mixReleaseMs);
 
         targetGain = std::pow (10.0f, p.level / 20.0f);
         if (gain < 0.0f) gain = targetGain;
@@ -113,20 +118,17 @@ public:
             s.pitchEnv -= s.pitchEnv * pitchStep;
             s.age += ms;
 
-            switch (s.stage)
-            {
-                case attack:  if ((s.env += ms / std::max (0.1f, p.attackMs)) >= 1.0f) { s.env = 1.0f; s.stage = decay; } break;
-                case decay:   s.env += (p.sustain - s.env) * decayStep; break;
-                case release: s.env -= s.env * releaseStep; break;
-                case idle:    break;
-            }
+            advance (s.stage, s.env, ms / std::max (0.1f, p.attackMs), p.sustain, decayStep, releaseStep);
+            advance (s.mixStage, s.mixEnv, ms / std::max (0.1f, p.mixAttackMs), p.mixSustain, mixDecayStep, mixReleaseStep);
+            s.mixTarget = std::clamp (p.crushMix + p.mixEnv * s.mixEnv, 0.0f, 1.0f);
+            if (! p.mixSmooth || s.mix < 0.0f) s.mix = s.mixTarget;
 
             s.lfoPhase += p.lfoRate * ms * 0.001f;
             if (s.lfoPhase >= 1.0f)
             {
                 s.lfoPhase -= std::floor (s.lfoPhase);
                 random = random * 1664525u + 1013904223u;
-                s.held = (float) (random >> 16) / 32767.5f - 1.0f;
+                s.held = linked && v > 0 ? voices[0].held : (float) (random >> 16) / 32767.5f - 1.0f;
             }
             const float fade = p.lfoDelayMs < 1.0f ? 1.0f : std::clamp (s.age / p.lfoDelayMs - 1.0f, 0.0f, 1.0f);
             const float raw = lfoValue (p.lfoShape, s), lfo = raw * fade;
@@ -150,7 +152,7 @@ public:
         overflow = p.overflow;
         prefilter = p.crushPrefilter && crushStep < 1.0f;
         jitter = p.crushJitter;
-        mix = p.crushMix;
+        mixSmooth = p.mixSmooth;
     }
 
     float pitch (int v) const { return voices[(size_t) v].pitch; }      // MIDI note number, all modulation applied
@@ -180,12 +182,23 @@ public:
 
 private:
     enum Stage { idle, attack, decay, release };
+    static void advance (Stage& stage, float& env, float attackStep, float sustain, float decayStep, float releaseStep)
+    {
+        switch (stage)
+        {
+            case attack:  if ((env += attackStep) >= 1.0f) { env = 1.0f; stage = decay; } break;
+            case decay:   env += (sustain - env) * decayStep; break;
+            case release: env -= env * releaseStep; break;
+            case idle:    break;
+        }
+    }
     struct Voice
     {
         float note = 60.0f, velocity = 1.0f, pitch = 60.0f, glide = 0.0f, pitchEnv = 0.0f, age = 0.0f, env = 0.0f;
         float lfoPhase = 0.0f, held = 0.0f, amp = 1.0f, ampTarget = 1.0f, g = -1.0f, gTarget = 0.1f;
         float a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f, pre1 = 0.0f, pre2 = 0.0f, crushed = 0.0f, left = 1.0f, right = 1.0f;
-        Stage stage = idle;
+        float mix = -1.0f, mixTarget = 1.0f, mixEnv = 0.0f;
+        Stage stage = idle, mixStage = idle;
     };
 
     bool crushClock()                           // true when the converter takes a new sample
@@ -207,7 +220,8 @@ private:
             s.pre2 += prefilterCoeff * (s.pre1 - s.pre2);
         }
         if (sample) s.crushed = convert (prefilter ? s.pre2 : x);
-        x += mix * (s.crushed - x);
+        if (mixSmooth) s.mix += (s.mixTarget - s.mix) * smooth;
+        x += s.mix * (s.crushed - x);
 
         s.g += (s.gTarget - s.g) * smooth;
         s.amp += (s.ampTarget - s.amp) * smooth;
@@ -273,9 +287,9 @@ private:
     std::array<Voice, N> voices {};
     std::array<DcBlocker, 2> dc;
     float rate = 48000.0f, bend = 0.0f, wheel = 0.0f, lastPitch = -1000.0f, gain = -1.0f, targetGain = 0.5f;
-    float drive = 1.0f, crushStep = 2.0f, crushPhase = 1.0f, quantiseSteps = 0.0f, prefilterCoeff = 1.0f, jitter = 0.0f, wobble = 1.0f, mix = 1.0f, damping = 1.4f;
+    float drive = 1.0f, crushStep = 2.0f, crushPhase = 1.0f, quantiseSteps = 0.0f, prefilterCoeff = 1.0f, jitter = 0.0f, wobble = 1.0f, damping = 1.4f;
     int filterType = 0, overflow = 0;
-    bool prefilter = false;
+    bool prefilter = false, linked = false, mixSmooth = false;
     uint32_t random = 0x1234567u;
 };
 } // namespace psr

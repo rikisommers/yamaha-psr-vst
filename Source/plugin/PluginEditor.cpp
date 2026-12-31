@@ -580,7 +580,7 @@ void PsrEditor::timerCallback()
         const int pads = psr.instrument->pads, from = juce::jlimit (0, pads - 1, psr.selected);
         for (int d = 0; d < pads && ! psr.inKit (psr.selected); ++d)
             for (int pad : { from - d, from + d }) if (psr.inKit (pad)) { psr.selected = pad; break; }
-        if (shownPads == 0) psr.editing = false;
+        if (shownPads == 0) psr.editing = psr.editingAll = false;
         layoutColumns();
         rebuildAdvanced();
         emptyKit.setVisible (shownPads == 0);
@@ -589,9 +589,9 @@ void PsrEditor::timerCallback()
         paste.setEnabled (shownPads != 0 && ! clipboard.values.empty());
         add.setEnabled (shownPads != (1 << pads) - 1);
     }
-    if (kit && psr.editing && juce::roundToInt (psr.padValue (psr.selected, "engine")) != shownEngine) rebuildAdvanced();
+    if (kit && psr.editing && ! psr.editingAll && juce::roundToInt (psr.padValue (psr.selected, "engine")) != shownEngine) rebuildAdvanced();
     for (int i = 0; i < columns.size(); ++i)
-        static_cast<Column*> (columns[i])->refresh (i == psr.selected && (kit || psr.editing), i == psr.selected && psr.editing);
+        static_cast<Column*> (columns[i])->refresh ((i == psr.selected && kit) || (i == psr.editedColumn() && psr.editing), i == psr.editedColumn() && psr.editing);
     if (! kit) return;
     if (shownPads == 0) { soundTitle.setText ("Empty kit", juce::dontSendNotification); sound.setButtonText ({}); return; }
     soundTitle.setText ("Pad " + juce::String (psr.selected + 1) + " sound", juce::dontSendNotification);
@@ -602,14 +602,15 @@ void PsrEditor::select (int column)
 {
     if (column == psr.selected) return;
     psr.selected = column;
-    if (psr.editing) rebuildAdvanced();
+    if (psr.editing && ! psr.editingAll) rebuildAdvanced();      // All Pads stays open while pads are played and tuned
     timerCallback();
 }
 
 void PsrEditor::toggleEdit (int column)
 {
-    psr.editing = ! (psr.editing && psr.selected == column);
-    psr.selected = column;
+    psr.editing = ! (psr.editing && psr.editedColumn() == column);
+    psr.editingAll = psr.editing && psr.instrument->pads > 0 && column >= psr.instrument->pads;
+    if (psr.instrument->pads == 0 || column < psr.instrument->pads) psr.selected = column;
     rebuildAdvanced();
     timerCallback();
 }
@@ -623,7 +624,7 @@ void PsrEditor::rebuildAdvanced()
     if (psr.editing)
     {
         shownEngine = instrument.pads > 0 ? juce::roundToInt (psr.padValue (psr.selected, "engine")) : -1;
-        for (auto& row : instrument.columns[(size_t) psr.selected].advanced)
+        for (auto& row : instrument.columns[(size_t) psr.editedColumn()].advanced)
         {
             std::vector<Panel*> strip;
             float total = 0.0f;

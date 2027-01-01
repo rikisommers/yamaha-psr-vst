@@ -643,6 +643,27 @@ private:
     std::array<ColumnSpec::Role, 4> roles {};
 };
 
+// An arrow that turns back, or its mirror image.
+class UndoButton : public juce::Button
+{
+public:
+    explicit UndoButton (bool forward) : Button ({}), again (forward) { setTitle (again ? "Redo" : "Undo"); }
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        getLookAndFeel().drawButtonBackground (g, *this, {}, over, down);
+        juce::Path arrow;
+        arrow.startNewSubPath (-1.5f, -6.5f); arrow.lineTo (-5.5f, -2.5f); arrow.lineTo (-1.5f, 1.5f);
+        arrow.startNewSubPath (-5.5f, -2.5f); arrow.lineTo (2.0f, -2.5f);
+        arrow.addCentredArc (2.0f, 1.25f, 3.75f, 3.75f, 0, 0, juce::MathConstants<float>::pi);
+        arrow.lineTo (-2.0f, 5.0f);
+        const auto c = getLocalBounds().toFloat().getCentre();
+        g.setColour (inkColour.withMultipliedAlpha (isEnabled() ? 1.0f : 0.35f));
+        g.strokePath (arrow, juce::PathStrokeType (1.6f), juce::AffineTransform::scale (again ? -1.0f : 1.0f, 1.0f).translated (c.x, c.y));
+    }
+private:
+    const bool again;
+};
+
 // A dustbin.
 class BinButton : public juce::Button
 {
@@ -976,6 +997,14 @@ PsrEditor::PsrEditor (PsrProcessor& p)
     init.setBounds (bar.removeFromRight (kit ? 85 : 60).reduced (2, 0));
     save.setBounds (bar.removeFromRight (kit ? 95 : 80).reduced (2, 0));
     next.setBounds (bar.removeFromRight (34).reduced (2, 0));
+    undo = std::make_unique<UndoButton> (false);
+    redo = std::make_unique<UndoButton> (true);
+    undo->setBounds (bar.removeFromLeft (30).reduced (2, 0));
+    redo->setBounds (bar.removeFromLeft (30).reduced (2, 0));
+    undo->onClick = [this] { if (psr.undo()) timerCallback(); };
+    redo->onClick = [this] { if (psr.redo()) timerCallback(); };
+    content.addAndMakeVisible (*undo);
+    content.addAndMakeVisible (*redo);
     previous.setBounds (bar.removeFromLeft (34).reduced (2, 0));
     patch.setBounds (bar.reduced (2, 0));
     previous.setTitle ("Previous patch");
@@ -1055,6 +1084,11 @@ bool PsrEditor::keyPressed (const juce::KeyPress& press)
 {
     static const juce::String lower ("zsxdcvgbhnjm,l.;/"), upper ("q2w3er5t6y7ui9o0p");
     const auto mods = press.getModifiers();
+    if (mods.isCommandDown() && juce::CharacterFunctions::toLowerCase ((juce::juce_wchar) press.getKeyCode()) == 'z')
+    {
+        if (mods.isShiftDown() ? psr.redo() : psr.undo()) timerCallback();
+        return true;
+    }
     if (mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) return false;
     const auto key = juce::CharacterFunctions::toLowerCase ((juce::juce_wchar) press.getKeyCode());
     if (key == '[' || key == ']') { releaseKeys (true); psr.octave = juce::jlimit (-3, 3, psr.octave + (key == ']' ? 1 : -1)); return true; }
@@ -1170,6 +1204,10 @@ void PsrEditor::fitWindow()
 void PsrEditor::timerCallback()
 {
     if (! typed.empty()) releaseKeys (false);                   // the focus may have gone elsewhere before a key came up
+    undo->setEnabled (psr.undoName().isNotEmpty());
+    redo->setEnabled (psr.redoName().isNotEmpty());
+    undo->setTooltip (psr.undoName().isEmpty() ? juce::String ("Nothing to undo") : "Undo: " + psr.undoName());
+    redo->setTooltip (psr.redoName().isEmpty() ? juce::String ("Nothing to redo") : "Redo: " + psr.redoName());
     patch.setButtonText (psr.patchName() + (psr.patchEdited() ? " (edited)" : ""));
     const bool kit = psr.instrument->pads > 0;
     if (kit && psr.groupSelected && ! psr.keyboardMode() && psr.padsIn (psr.selectedGroup) == 0) psr.groupSelected = false;
@@ -1359,6 +1397,7 @@ void PsrEditor::addSoundBar()
     keyboardMode.setColour (juce::TextButton::buttonOnColourId, psr.instrument->accent);
     keyboardMode.onClick = [this]
     {
+        const PsrProcessor::Step step (psr, "Keyboard Mode");
         const int group = psr.groupSelected ? psr.selectedGroup : -1;
         psr.setKeyboardMode (! psr.keyboardMode());
         if (psr.keyboardMode() && group >= 0) psr.setKeyboardPlays (group);                 // the one that was selected

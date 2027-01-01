@@ -4,10 +4,11 @@
 #include "Scope.h"
 #include <optional>
 
-class PsrProcessor : public juce::AudioProcessor
+class PsrProcessor : public juce::AudioProcessor, private juce::AudioProcessorParameter::Listener
 {
 public:
     explicit PsrProcessor (InstrumentId);
+    ~PsrProcessor() override;
 
     void prepareToPlay (double sampleRate, int) override;
     void releaseResources() override {}
@@ -38,6 +39,25 @@ public:
     bool patchEdited() const;                       // differs from what was last loaded or saved
     juce::File patchFolder() const;
     static constexpr const char* patchExtension = ".psrpatch";
+
+    // Undo (message thread): what was done here by hand, one step for each. The host's automation isn't part of it,
+    // and stays as it is when a step is taken back: only what the step changed goes back.
+    class Step                                      // makes one step of everything that happens while it exists
+    {
+    public:
+        Step (PsrProcessor&, const juce::String& what);
+        ~Step();
+    private:
+        PsrProcessor& psr;
+        const juce::String what;
+        std::vector<float> before, reference, soundReference;
+        juce::NamedValueSet names;
+        JUCE_DECLARE_NON_COPYABLE (Step)
+    };
+    bool undo();
+    bool redo();
+    juce::String undoName() const { return done.empty() ? juce::String() : done.back().what; }          // or nothing
+    juce::String redoName() const { return undone.empty() ? juce::String() : undone.back().what; }
 
     // Single sounds, for instruments with pads
     void loadSound (int pad, const Sound&);
@@ -115,6 +135,26 @@ private:
     bool edited (const std::vector<float>& from, size_t first, size_t count) const;
     void pullParameters();
     std::vector<float> currentValues() const;
+
+    struct Edit
+    {
+        struct Value { size_t index; float before, after; };
+        struct Name { juce::Identifier id; juce::var before, after; };
+        juce::String what;
+        std::vector<Value> values;
+        std::vector<Name> names;
+        std::vector<float> reference[2], soundReference[2];     // before and after; empty if they stayed
+        juce::uint32 time = 0;
+    };
+    void parameterValueChanged (int, float) override {}
+    void parameterGestureChanged (int, bool starting) override;
+    juce::NamedValueSet names() const;
+    void record (Edit);
+    void apply (const Edit&, bool back);
+    std::vector<Edit> done, undone;
+    std::vector<std::pair<size_t, float>> held;     // controls being moved, and where they were
+    std::vector<size_t> places;                     // from the host's order of parameters to ours
+    int steps = 0;                                  // how many are open, one inside the other
 
     int removed = -1;
     std::atomic<int> pressed { 0 };                 // pads to play in the next block, one bit each

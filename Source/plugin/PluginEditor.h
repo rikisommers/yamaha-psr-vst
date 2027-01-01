@@ -75,6 +75,7 @@ private:
     Strip strip;
     juce::Viewport scroller;
     int lastShown = -1;                         // the column last scrolled to
+    std::unique_ptr<juce::Button> undo, redo;
     std::unique_ptr<juce::Component> scope;     // the output display
     std::unique_ptr<juce::Component> key;       // row names, where the columns share them
     juce::OwnedArray<juce::Component> columns, panels;

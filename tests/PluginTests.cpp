@@ -955,6 +955,67 @@ static void test (InstrumentId id, const juce::File& output)
         silence();
     }
 
+    // Undo: each thing done by hand is one step, and automation is left alone.
+    {
+        PsrProcessor u (id);
+        const auto& params = instrument.params;
+        const auto all = [&] { std::vector<float> v; for (auto& d : params) v.push_back (value (u, d)); return v; };
+        const auto alike = [&] (const std::vector<float>& a, const std::vector<float>& b) { for (size_t i = 0; i < a.size(); ++i) if (std::abs (a[i] - b[i]) > (params[i].max - params[i].min) * 1e-4f) return false; return true; };
+        const auto turn = [&] (size_t i, float to) { auto* x = u.state.getParameter (params[i].id); x->beginChangeGesture(); x->setValueNotifyingHost (to * 0.5f); x->setValueNotifyingHost (to); x->endChangeGesture(); };
+        std::vector<size_t> knobs;
+        for (size_t i = 0; i < params.size() && knobs.size() < 3; ++i) if (params[i].kind == ParamDef::number) knobs.push_back (i);
+        check (u.undoName().isEmpty() && ! u.undo() && ! u.redo(), "there is nothing to undo at first");
+        const auto start = all();
+        turn (knobs[0], 0.9f);
+        const auto one = all();
+        turn (knobs[1], 0.8f);
+        const auto two = all();
+        u.state.getParameter (params[knobs[2]].id)->setValueNotifyingHost (0.77f);          // automation
+        const float automated = value (u, params[knobs[2]]);
+        const auto with = [&] (std::vector<float> v) { v[knobs[2]] = automated; return v; };
+        const bool back = u.undoName() == params[knobs[1]].name && u.undo() && alike (all(), with (one)) && u.undo() && alike (all(), with (start)) && ! u.undo();
+        const bool forth = u.redo() && alike (all(), with (one)) && u.redo() && alike (all(), with (two)) && ! u.redo();
+        check (back && forth, "knobs are undone and redone one by one, leaving automation as it is");
+        u.undo();
+        turn (knobs[0], 0.2f);
+        check (u.redoName().isEmpty(), "a new edit drops what could be redone");
+        for (float to : { 0.3f, 0.4f, 0.5f }) turn (knobs[0], to);
+        check (u.undo() && alike (all(), with (one)), "quick turns of one knob, as with the mouse wheel, are one step");
+        const auto name = u.patchName();
+        const auto before = all();
+        const bool wasEdited = u.patchEdited();
+        u.loadPatch (instrument.factory.back());
+        const auto loaded = all();
+        check (u.undo() && u.patchName() == name && alike (all(), before) && u.patchEdited() == wasEdited && u.redo() && u.patchName() == instrument.factory.back().name && alike (all(), loaded) && ! u.patchEdited(), "loading a patch over edits can be undone and redone");
+        juce::MemoryBlock memory;
+        u.getStateInformation (memory);
+        u.setStateInformation (memory.getData(), (int) memory.getSize());
+        check (u.undoName().isEmpty(), "a song that loads starts with nothing to undo");
+
+        if (instrument.groups > 0)
+        {
+            u.loadPatch (instrument.factory.front());
+            const auto kit = all();
+            const int pads = u.padsInKit();
+            u.removePad (1); u.removePad (4); u.removePad (6);
+            const bool three = u.undoName() == "Remove " + u.soundName (6) && u.undo() && u.selected == 6 && u.undo() && u.undo() && u.padsInKit() == pads && alike (all(), kit);
+            check (three && u.removedPad() == -1, "several removed pads can be put back one after the other");
+            u.redo();
+            check (! u.inKit (1) && u.inKit (4) && u.undo(), "and removed again");
+            u.setGroup (0, 0); u.setGroup (1, 0); u.setGroupName (0, "Kicks");
+            const auto grouped = all();
+            u.ungroup (0);
+            const bool regrouped = u.undoName() == "Ungroup Kicks" && u.undo() && u.groupName (0) == "Kicks" && u.padsIn (0) == 3 && alike (all(), grouped);
+            const bool unnamed = u.undo() && u.groupName (0) == "Group A" && u.undo() && u.undo() && u.padsIn (0) == 0 && alike (all(), kit);
+            check (regrouped && unnamed, "grouping, naming and ungrouping can be undone");
+            const auto sound = u.soundName (2);
+            u.loadSound (2, instrument.sounds.back());
+            check (u.undo() && u.soundName (2) == sound && ! u.soundEdited (2) && alike (all(), kit), "so can choosing another sound");
+            const auto added = [&] { u.newKit(); return u.undo() && u.padsInKit() == pads && alike (all(), kit); };
+            check (added(), "and New Kit");
+        }
+    }
+
     // Patches and host state round-trip.
     juce::Random random (42);
     for (auto& d : instrument.params) p.state.getParameter (d.id)->setValueNotifyingHost (random.nextFloat());
@@ -1184,6 +1245,27 @@ static void test (InstrumentId id, const juce::File& output)
         check (shown && ! needless && gone && back, "Keyboard Mode shows the keys and their settings, and hides each pad's note");
         p.loadPatch (instrument.factory.front());
         wait();
+    }
+
+    {
+        PsrProcessor& q = p;                                    // the buttons and shortcuts
+        size_t i = 0;
+        while (instrument.params[i].kind != ParamDef::number) ++i;
+        auto* x = q.state.getParameter (instrument.params[i].id);
+        const float was = x->getValue(), to = was > 0.5f ? 0.1f : 0.9f;
+        x->beginChangeGesture(); x->setValueNotifyingHost (to); x->endChangeGesture();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+        auto* back = find (*editor, "Undo");
+        auto* forth = find (*editor, "Redo");
+        const auto at = [&] (float v) { return std::abs (x->getValue() - v) < 1e-4f; };
+        const bool ready = back->isEnabled() && ! forth->isEnabled();
+        back->onClick();
+        const bool undone = at (was) && forth->isEnabled();
+        forth->onClick();
+        const bool redone = at (to);
+        const bool keys = editor->keyPressed ({ 'z', juce::ModifierKeys::commandModifier, 0 }) && at (was)
+                       && editor->keyPressed ({ 'z', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0 }) && at (to) && q.undo();
+        check (ready && undone && redone && keys, "Undo and Redo work from their buttons and the keyboard");
     }
 
     // Typing plays notes, whatever has the focus in the window, and in both of a kit's modes.

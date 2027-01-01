@@ -101,6 +101,125 @@ PsrProcessor::PsrProcessor (InstrumentId id)
     for (auto& d : instrument->params) values.push_back (state.getRawParameterValue (d.id));
     applied.assign (values.size(), std::numeric_limits<float>::quiet_NaN());
     loadPatch (instrument->factory.front());
+    done.clear();
+    places.resize ((size_t) getParameters().size());
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        auto* p = state.getParameter (instrument->params[i].id);
+        places[(size_t) p->getParameterIndex()] = i;
+        p->addListener (this);
+    }
+}
+
+PsrProcessor::~PsrProcessor() { for (auto* p : getParameters()) p->removeListener (this); }
+
+// ---- Undo -------------------------------------------------------------------------------------
+juce::NamedValueSet PsrProcessor::names() const
+{
+    juce::NamedValueSet set;
+    for (int i = 0; i < state.state.getNumProperties(); ++i) { const auto id = state.state.getPropertyName (i); set.set (id, state.state.getProperty (id)); }
+    return set;
+}
+
+PsrProcessor::Step::Step (PsrProcessor& p, const juce::String& w) : psr (p), what (w)
+{
+    if (psr.steps++ > 0) return;                                // part of a larger one
+    before = psr.currentValues();
+    reference = psr.reference;
+    soundReference = psr.soundReference;
+    names = psr.names();
+}
+
+PsrProcessor::Step::~Step()
+{
+    if (--psr.steps > 0) return;
+    Edit edit;
+    edit.what = what;
+    for (size_t i = 0; i < before.size(); ++i) if (const float v = psr.values[i]->load(); v != before[i]) edit.values.push_back ({ i, before[i], v });
+    auto now = psr.names();
+    for (auto& n : names) if (! now.contains (n.name)) now.set (n.name, {});
+    for (auto& n : now) if (names[n.name] != n.value) edit.names.push_back ({ n.name, names[n.name], n.value });
+    if (edit.values.empty() && edit.names.empty()) return;
+    if (reference != psr.reference)           { edit.reference[0] = reference;           edit.reference[1] = psr.reference; }
+    if (soundReference != psr.soundReference) { edit.soundReference[0] = soundReference; edit.soundReference[1] = psr.soundReference; }
+    psr.record (std::move (edit));
+}
+
+// A control moved by hand. Automation makes no gestures here.
+void PsrProcessor::parameterGestureChanged (int parameter, bool starting)
+{
+    if (steps > 0 || ! juce::MessageManager::existsAndIsCurrentThread()) return;
+    const size_t index = places[(size_t) parameter];
+    const float now = values[index]->load();
+    const auto at = std::find_if (held.begin(), held.end(), [&] (auto& h) { return h.first == index; });
+    if (starting) { if (at == held.end()) held.push_back ({ index, now }); return; }
+    if (at == held.end()) return;
+    const float before = at->second;
+    held.erase (at);
+    if (now == before) return;
+    const auto& d = instrument->params[index];
+    const auto time = juce::Time::getMillisecondCounter();
+    const bool turned = d.kind == ParamDef::number || d.kind == ParamDef::integer;
+    if (turned && undone.empty() && ! done.empty())             // the clicks of a mouse wheel are one turn
+        if (auto& last = done.back(); last.time != 0 && time - last.time < 700 && last.values.front().index == index)
+        {
+            last.values.front().after = now;
+            last.time = time;
+            return;
+        }
+    Edit edit;
+    edit.what = d.name;
+    edit.values.push_back ({ index, before, now });
+    edit.time = time;
+    record (std::move (edit));
+}
+
+void PsrProcessor::record (Edit edit)
+{
+    undone.clear();
+    done.push_back (std::move (edit));
+    if (done.size() > 200) done.erase (done.begin());
+}
+
+void PsrProcessor::apply (const Edit& edit, bool back)
+{
+    const int padsBefore = padsInKit();
+    ++steps;                                                    // not a step itself
+    for (auto& v : edit.values) setValue (v.index, back ? v.before : v.after);
+    for (auto& n : edit.names)
+    {
+        const auto& to = back ? n.before : n.after;
+        if (to.isVoid()) state.state.removeProperty (n.id, nullptr); else state.state.setProperty (n.id, to, nullptr);
+    }
+    if (const auto& r = edit.reference[back ? 0 : 1]; ! r.empty()) reference = r;
+    if (const auto& r = edit.soundReference[back ? 0 : 1]; ! r.empty()) soundReference = r;
+    --steps;
+    const int there = padsInKit();
+    if (removed >= 0 && inKit (removed)) removed = -1;
+    for (int pad = instrument->pads; --pad >= 0;)
+    {
+        if (((there & ~padsBefore) >> pad) & 1) { selected = pad; groupSelected = false; }          // show what came back
+        if (edit.values.size() < 4 && (((padsBefore & ~there) >> pad) & 1)) removed = pad;
+    }
+}
+
+bool PsrProcessor::undo()
+{
+    if (done.empty() || ! held.empty()) return false;
+    apply (done.back(), true);
+    done.back().time = 0;
+    undone.push_back (std::move (done.back()));
+    done.pop_back();
+    return true;
+}
+
+bool PsrProcessor::redo()
+{
+    if (undone.empty() || ! held.empty()) return false;
+    apply (undone.back(), false);
+    done.push_back (std::move (undone.back()));
+    undone.pop_back();
+    return true;
 }
 
 void PsrProcessor::pullParameters()
@@ -185,6 +304,7 @@ void PsrProcessor::setValue (size_t i, float value)
 
 void PsrProcessor::loadPatch (const Patch& patch)
 {
+    const Step step (*this, "Load " + patch.name);
     for (size_t i = 0; i < values.size(); ++i) setValue (i, patch.values[i]);
     reference = soundReference = currentValues();
     for (int pad = 0; pad < instrument->pads; ++pad) nameSound (pad, pad < patch.sounds.size() ? patch.sounds[pad] : juce::String ("Init"));
@@ -195,6 +315,7 @@ void PsrProcessor::loadPatch (const Patch& patch)
 
 int PsrProcessor::addLfo()
 {
+    const Step step (*this, "Add LFO");
     for (int n = 0; n < Instrument::moreLfos; ++n)
     {
         const auto id = lfoPrefix() + Instrument::lfoId (n), on = id + "On";
@@ -207,7 +328,7 @@ int PsrProcessor::addLfo()
     return -1;
 }
 
-void PsrProcessor::removeLfo (int n) { if (const int i = instrument->indexOf (lfoPrefix() + Instrument::lfoId (n) + "On"); i >= 0) setValue ((size_t) i, 0.0f); }
+void PsrProcessor::removeLfo (int n) { const Step step (*this, "Remove LFO " + juce::String (n + 2)); if (const int i = instrument->indexOf (lfoPrefix() + Instrument::lfoId (n) + "On"); i >= 0) setValue ((size_t) i, 0.0f); }
 
 juce::File PsrProcessor::patchFolder() const
 {
@@ -286,6 +407,7 @@ Sound PsrProcessor::soundOn (int pad) const
 
 void PsrProcessor::loadSound (int pad, const Sound& sound)
 {
+    const Step step (*this, "Load " + sound.name);
     for (int i = 0; i < instrument->soundLength(); ++i)
     {
         const auto index = instrument->soundParam (pad, i);
@@ -374,6 +496,7 @@ int PsrProcessor::padsInKit() const
 
 void PsrProcessor::newKit()
 {
+    const Step step (*this, "New Kit");
     Patch empty { "Untitled Kit", {} };
     for (auto& d : instrument->params) empty.values.push_back (d.id.endsWith (juce::String ("_") + Instrument::inKit) ? 0.0f : d.initial);
     loadPatch (empty);
@@ -381,6 +504,7 @@ void PsrProcessor::newKit()
 
 int PsrProcessor::addPad (const Sound& sound)
 {
+    const Step step (*this, "Add " + sound.name);
     juce::Array<int> taken;
     int pad = -1;
     for (int i = instrument->pads; --i >= 0;)
@@ -399,6 +523,7 @@ int PsrProcessor::addPad (const Sound& sound)
 
 void PsrProcessor::removePad (int pad)
 {
+    const Step step (*this, "Remove " + soundName (pad));
     const int group = groupOf (pad);
     setPad (pad, Instrument::inKit, 0.0f);
     if (group >= 0 && padsIn (group) == 0 && keyboardPlays() == group) setKeyboardPlays (-1);
@@ -408,6 +533,7 @@ void PsrProcessor::removePad (int pad)
 int PsrProcessor::restorePad()
 {
     const int pad = removed;
+    const Step step (*this, "Put back " + (pad >= 0 ? soundName (pad) : juce::String()));
     if (pad >= 0) setPad (pad, Instrument::inKit, 1.0f);
     removed = -1;
     return pad;
@@ -431,6 +557,7 @@ void PsrProcessor::setGroup (int pad, int group)
 {
     const int before = groupOf (pad);
     if (before == group) return;
+    const Step step (*this, group < 0 ? "Leave group" : "Group " + soundName (pad));
     if (group >= 0 && padsIn (group) == 0)                      // a new one starts plain, on this pad's note
     {
         const auto pre = Instrument::groupPrefix (group);
@@ -443,7 +570,7 @@ void PsrProcessor::setGroup (int pad, int group)
     if (before >= 0 && padsIn (before) == 0 && keyboardPlays() == before) setKeyboardPlays (-1);
 }
 
-void PsrProcessor::ungroup (int group) { const int mask = padsIn (group); for (int pad = 0; pad < instrument->pads; ++pad) if ((mask >> pad) & 1) setGroup (pad, -1); }
+void PsrProcessor::ungroup (int group) { const Step step (*this, "Ungroup " + groupName (group)); const int mask = padsIn (group); for (int pad = 0; pad < instrument->pads; ++pad) if ((mask >> pad) & 1) setGroup (pad, -1); }
 
 static juce::Identifier groupProperty (int group) { return "group" + juce::String (group + 1); }
 juce::String PsrProcessor::groupName (int group) const
@@ -451,7 +578,7 @@ juce::String PsrProcessor::groupName (int group) const
     const auto name = state.state.getProperty (groupProperty (group)).toString();
     return name.isNotEmpty() ? name : "Group " + juce::String::charToString ((juce::juce_wchar) ('A' + group));
 }
-void PsrProcessor::setGroupName (int group, const juce::String& name) { state.state.setProperty (groupProperty (group), name.trim().substring (0, 40), nullptr); }
+void PsrProcessor::setGroupName (int group, const juce::String& name) { const Step step (*this, "Rename group"); state.state.setProperty (groupProperty (group), name.trim().substring (0, 40), nullptr); }
 
 bool PsrProcessor::saveGroup (int group, const juce::File& file)
 {
@@ -475,7 +602,7 @@ bool PsrProcessor::saveGroup (int group, const juce::File& file)
             writeSound (*e, pad);
         }
     if (file.getParentDirectory().createDirectory().failed() || ! xml.writeTo (file)) return false;
-    setGroupName (group, file.getFileNameWithoutExtension());
+    state.state.setProperty (groupProperty (group), file.getFileNameWithoutExtension(), nullptr);       // saving isn't a step
     return true;
 }
 
@@ -492,6 +619,7 @@ juce::String PsrProcessor::loadGroup (const juce::File& file, int& group)
     if (to < 0) return "All four groups are in use. Ungroup one first.";
     if (needed > room.size()) return "The group needs " + juce::String (needed) + " free pads, and there " + (room.size() == 1 ? "is 1." : "are " + juce::String (room.size()) + ".");
 
+    const Step step (*this, "Add " + file.getFileNameWithoutExtension());
     int next = 0;
     for (auto* e : xml->getChildWithTagNameIterator ("PAD"))
     {
@@ -570,6 +698,9 @@ void PsrProcessor::setStateInformation (const void* data, int size)
                         tree.appendChild ({ "PARAM", { { "id", d.id }, { "value", juce::jlimit (d.min, d.max, (float) source["value"] * d.fromScale + d.fromOffset) } } }, nullptr);
             state.replaceState (tree);
             reference = soundReference = currentValues();
+            done.clear();                                       // these were about another state
+            undone.clear();
+            held.clear();
         }
 }
 

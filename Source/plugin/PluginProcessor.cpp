@@ -31,21 +31,29 @@ static juce::AudioProcessorValueTreeState::ParameterLayout createLayout (const I
     for (int pad = 0; pad < instrument.pads; ++pad)
         groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("pad" + juce::String (pad + 1), "Pad " + juce::String (pad + 1), " | "));
 
+    const auto keyboardGroup = [&] { groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("keyboard", "Keyboard", " | ")); };
+    size_t keyGroup = 0;
+    std::vector<size_t> blockGroups;
     for (auto& block : instrument.soundBlocks)                  // what came later goes last
+    {
+        if (keyGroup == 0 && block.first > instrument.keyFirst) { keyGroup = groups.size(); keyboardGroup(); }
+        blockGroups.push_back (groups.size());
         for (int pad = 0; pad <= instrument.pads; ++pad)
         {
             const auto name = pad < instrument.pads ? "Pad " + juce::String (pad + 1) : juce::String ("All Pads");
             groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> (block.name.toLowerCase() + juce::String (pad + 1), name + " " + block.name, " | "));
         }
-    if (instrument.keyFirst > 0) groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("keyboard", "Keyboard", " | "));
+    }
     const auto groupOf = [&] (int index)                        // or groups.size() for none
     {
         if (index < instrument.pads * instrument.padStride) return (size_t) (index / instrument.padStride);
-        if (instrument.keyFirst > 0 && index >= instrument.keyFirst) return groups.size() - 1;
+        int from = 0;
+        size_t group = groups.size();
+        if (instrument.keyFirst > 0 && index >= instrument.keyFirst) { from = instrument.keyFirst; group = keyGroup; }
         for (int b = (int) instrument.soundBlocks.size(); --b >= 0;)
-            if (const auto& block = instrument.soundBlocks[(size_t) b]; index >= block.first)
-                return (size_t) (instrument.pads + b * (instrument.pads + 1) + std::min (instrument.pads, (index - block.first) / block.size));
-        return groups.size();
+            if (const auto& block = instrument.soundBlocks[(size_t) b]; index >= block.first && block.first >= from)
+                return blockGroups[(size_t) b] + (size_t) std::min (instrument.pads, (index - block.first) / block.size);
+        return group;
     };
 
     for (size_t index = 0; index < instrument.params.size(); ++index)

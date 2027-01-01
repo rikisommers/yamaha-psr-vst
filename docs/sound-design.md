@@ -126,6 +126,8 @@ Play basses low and bells high: each patch was matched at the sample's own pitch
 - For grit, lower a hat's or snare's **Noise Clk** to about 5 kHz.
 - **Gritty attack**: on a snare, Crush Rate 4 kHz, then in its mix envelope Env Amt 100 %, Decay 60 ms, Sustain 0.
 - **No two hats alike**: Filter Type **Band**, Cutoff 6 kHz, + Add LFO with Module Filter, Shape Random S&H, Rate 8 Hz, Amount 20 %. Leave Key Sync off.
+- **Wandering toms** (the two drum machines): in ALL DRUMS, **Edit**, LFO 2 with Module Drum, Mid Tom, Target Tune, Shape Random S&H, Rate 8 Hz, Amount 10 %.
+- **Auto-pan**: on a pad, + Add LFO with Module Pad, Target Pan, Shape Triangle, Rate 0.5 Hz, Amount 60 %.
 - **Rolling kit**: on **All Pads**, + Add LFO on Crush Rate, Shape Triangle, Rate 0.25 Hz, Amount 50 %. The whole kit sinks into aliasing and comes back.
 - **Layered clap on the keys**: **New Kit**, add *Hand Clap*, *Toy Clap* and *Stick*, then turn on **Keyboard Mode**. Lower the layers until the first one leads. Turn **Noise** down if the top keys get too thin, and use **All Pads** to drive the layers together. To cut the sound with the key, set each pad's Amp **Release** to about 100 ms.
 - To glue a kit, use **All Pads**: Overflow **Clip**, Drive about 12 dB, then lower its Level. Each drum keeps its own Tune.

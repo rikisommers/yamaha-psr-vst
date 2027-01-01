@@ -107,6 +107,7 @@ public:
     static constexpr const char* sourceIds[3][12] = { { "tone", "toneDecay", "click", "noise", "noiseDecay", "noiseTone", "noiseClock" },                     // as PadParams::AnalogTarget and so on
                                                       { "opMult", "opAttack", "opDecay", "opSustain", "opRelease", "modLevel", "modMult", "modAttack", "modDecay", "modSustain", "modRelease", "feedback" },
                                                       { "chipDecay", "dacBits" } };
+    static constexpr const char* placeIds[] = { "level", "pan", "sweep", "sweepTime", "ampAttack", "ampHold", "ampDecay", "ampRelease" };     // as PadParams::PlaceTarget
     static constexpr const char* sourceMenus[3] = { "AnalogTarget", "FmTarget", "DigitalTarget" };
     // Only engines that have the live functions get here.
     float liveControl (int pad, int target) const { if constexpr (isKit) return engine.live (pad).control (target); else return engine.live (target); }
@@ -154,12 +155,14 @@ public:
         if (pad < 0) return false;
         for (auto& op : lfoOps) for (auto* t : opSuffixes) if (id == op + t) return true;
         if (isKit && pad < pads) for (auto& row : sourceIds) for (auto* x : row) if (x != nullptr && id == x) return true;
+        if (isKit && pad < pads) for (auto* x : placeIds) if (id == x) return true;
+        for (auto& row : drumKnobs) if (row.contains (id)) return true;
         return juce::StringArray { "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits", "cutoff", "resonance", "lfoRate", "lfoPitch", "lfoFilter", "lfoAmp" }.contains (id)
             || (id.startsWith ("lfo") && id.length() > 4 && (id.substring (4) == "Rate" || id.substring (4) == "Amount"));
     }
 
-    // The Module menu leaves out Operator on a chip that has none, and a drum pad has its engine in that place.
-    int moduleFrom (float v) const { const int m = juce::roundToInt (v); if (isKit) return m == 3 ? (int) S::AliasLfo::source : m; return lfoOps.isEmpty() && m == S::AliasLfo::oper ? (int) S::AliasLfo::otherLfo : m; }
+    // The Module menu leaves out Operator on a chip that has none, and a drum pad has its engine in that place. A drum machine has no pitch for all of it, but its drums.
+    int moduleFrom (float v) const { using L = S::AliasLfo; const int m = juce::roundToInt (v); if (isKit) return m == 3 ? (int) L::source : m == 5 ? (int) L::place : m; if (! drumKnobs.empty()) return m == 2 ? (int) L::source : m == 3 ? (int) L::otherLfo : m; return lfoOps.isEmpty() && m == S::AliasLfo::oper ? (int) S::AliasLfo::otherLfo : m; }
     // Does another LFO move this one's Amount?
     bool amountMoves (size_t n, const ValueOf& v, int depth = 0) const
     {
@@ -179,10 +182,12 @@ public:
         const auto get = [&] (const char* suffix) { return juce::roundToInt (v (id + suffix)); };
         S::AliasLfo o;
         if (o.on = v (id + "On") > 0.5f; ! o.on) return o;
-        o.oneWay = v (id + "OneWay") > 0.5f; o.lfo = get ("Lfo"); o.lfoTarget = get ("LfoTarget");
+        o.oneWay = v (id + "OneWay") > 0.5f; o.aliasOneWay = v (id + "AliasOneWay") > 0.5f; o.lfo = get ("Lfo"); o.lfoTarget = get ("LfoTarget");
         o.module = moduleFrom (v (id + "Module")); o.target = get ("Target"); o.filterTarget = get ("FilterTarget"); o.shape = get ("Shape");
         if (o.module == S::AliasLfo::oper) { o.op = get ("Op"); o.opTarget = get ("OpTarget"); }
-        if (o.module == S::AliasLfo::source) { o.op = engineOf (v); o.sourceTarget[(size_t) o.op] = get (sourceMenus[o.op]); }
+        if (o.module == S::AliasLfo::place) o.placeTarget = get ("PadTarget");
+        else if (o.module == S::AliasLfo::source && ! drumKnobs.empty()) { o.op = get ("Drum"); o.sourceTarget[0] = get ("DrumTarget"); }
+        else if (o.module == S::AliasLfo::source) { o.op = engineOf (v); o.sourceTarget[(size_t) o.op] = get (sourceMenus[o.op]); }
         o.rate = v (id + "Rate"); o.amount = v (id + "Amount"); o.delayMs = v (id + "Delay"); o.attackMs = v (id + "Attack");
         return o;
     }
@@ -191,6 +196,8 @@ public:
     {
         if (o.module == S::AliasLfo::filter) return o.filterTarget == 0 ? "cutoff" : "resonance";
         if (o.module == S::AliasLfo::otherLfo) return movesDepths (o) ? juce::String() : (o.lfo == 0 ? juce::String ("lfo") : lfoId (o.lfo - 1)) + (o.lfoTarget == S::AliasLfo::lfoSpeed ? "Rate" : "Amount");
+        if (o.module == S::AliasLfo::place) return placeIds[o.placeTarget];
+        if (o.module == S::AliasLfo::source && ! drumKnobs.empty()) return drumKnobs[(size_t) o.op][o.sourceTarget[0]];
         if (o.module == S::AliasLfo::source) return sourceIds[o.op][o.sourceTarget[(size_t) o.op]];
         if (o.module != S::AliasLfo::oper || o.op >= lfoOps.size()) return {};
         const auto id = lfoOps[o.op] + opSuffixes[o.opTarget];
@@ -198,10 +205,25 @@ public:
     }
     // LFO 1 has three knobs for its depth, which move together.
     static bool movesDepths (const S::AliasLfo& o) { return o.module == S::AliasLfo::otherLfo && o.lfo == 0 && o.lfoTarget == S::AliasLfo::lfoDepth; }
-    static bool isOctaves (const juce::String& id) { return id == "cutoff" || id == "toneDecay" || id == "chipDecay" || (id.startsWith ("noise") && id != "noise") || (id.startsWith ("lfo") && id.endsWith ("Rate")); }
+    bool isOctaves (const juce::String& fullId) const
+    {
+        if (! drumKnobs.empty() && ! fullId.startsWith ("lfo")) { const auto& d = def (fullId); return d.unit == " Hz" || d.unit == " ms"; }
+        const auto& id = fullId;
+        return id == "cutoff" || id == "sweepTime" || id == "ampDecay" || id == "ampRelease" || id == "toneDecay" || id == "chipDecay" || (id.startsWith ("noise") && id != "noise") || (id.startsWith ("lfo") && id.endsWith ("Rate"));
+    }
     float movedValue (const juce::String& id, float value, float change) const
     {
         const auto& d = def (id);
+        if constexpr (hasFx<P>::value)                          // one drum's control: as the engine does it
+            for (size_t drum = 0; drum < drumKnobs.size(); ++drum)
+                if (const int at = drumKnobs[drum].indexOf (id); at >= 0)
+                {
+                    P x = initial;
+                    const auto index = (size_t) indexOf (id);
+                    setters[index] (x, value);
+                    x.move ((int) drum, at, change);
+                    return getters[index] (x);
+                }
         if (id == "lfoPitch" || id == "lfoFilter" || id == "lfoAmp") return std::clamp (value * std::max (0.0f, 1.0f + change), d.min, d.max);
         if (isOctaves (id)) return std::clamp (value * std::exp2 (10.0f * change), d.min, d.max);
         if (id.endsWith ("Pitch")) return value + change;
@@ -210,6 +232,7 @@ public:
         value = std::clamp (value + change * (d.max - d.min), attack ? std::min (value, d.min + 1.0f) : d.min, d.max);
         return d.kind == ParamDef::integer ? std::round (value) : value;
     }
+    std::vector<juce::StringArray> drumKnobs;                   // for a drum machine: the ids of each drum's controls, as its Params::move numbers them; empty for none
     juce::StringArray lfoOps;                                   // what the ids of each operator's controls start with
     static constexpr const char* opSuffixes[] = { "Mult", "Pitch", "Level", "Attack", "Decay", "Sustain", "Release", "Detune", "Fade" };     // as AliasLfo::OpTarget
 
@@ -309,8 +332,7 @@ public:
         attack.off = ParamDef::atMin;
         attack.since = 12;
         attack.from = pre + "lfoDelay";
-        for (auto& c : columns) for (auto& row : c.advanced) for (auto& panel : row)
-            if (const int at = panel.ids.indexOf (pre + "lfoDelay"); at >= 0) panel.ids.insert (at + 1, pre + "lfoAttack");
+        showAfter (pre + "lfoDelay", pre + "lfoAttack");
     }
     void addLfoAttack()                                         // for everything but a kit
     {
@@ -488,11 +510,11 @@ public:
     {
         using L = S::AliasLfo;
         juce::StringArray modules { "Aliasing", "Filter", "LFO" };
-        if (whole) modules = { "Aliasing", "Filter", "Pitch", "Engine", "LFO" };
-        choice (id + "Module", title + "Module", "Module", modules, SHAPE (module), whole ? "Which part of the pad this LFO moves. Engine: a control of the analog, FM or digital sound itself. LFO: another LFO of this pad"
+        if (whole) modules = { "Aliasing", "Filter", "Pitch", "Engine", "LFO", "Pad" };
+        choice (id + "Module", title + "Module", "Module", modules, SHAPE (module), whole ? "Which part of the pad this LFO moves. Engine: a control of the analog, FM or digital sound itself. Pad: its level, pan, sweep or amp envelope. LFO: another LFO of this pad"
                                                                                           : "Which part this LFO moves. LFO: another LFO for all pads");
         setters.back() = [this, shape, whole] (P& x, float v) { shape (x).module = whole ? moduleFrom (v) : v > 1.5f ? (int) L::otherLfo : juce::roundToInt (v); };
-        getters.back() = [shape, whole] (P& x) { const int m = shape (x).module; return m == L::source ? 3.0f : m == L::otherLfo ? (whole ? 4.0f : 2.0f) : (float) m; };
+        getters.back() = [shape, whole] (P& x) { const int m = shape (x).module; return m == L::source ? 3.0f : m == L::place ? 5.0f : m == L::otherLfo ? (whole ? 4.0f : 2.0f) : (float) m; };
         choice (id + "FilterTarget", title + "Filter Target", "Target", { "Cutoff", "Resonance" }, SHAPE (filterTarget), "The filter control that this LFO moves. The filter must be on");
         if (! whole) return;
         const juce::StringArray targets[3] = { { "Tone", "Tone Decay", "Click", "Noise", "Noise Decay", "Noise Tone", "Noise Clock" },
@@ -501,14 +523,50 @@ public:
         for (size_t e = 0; e < 3; ++e)
             choice (id + sourceMenus[e], title + engines[e] + " Target", "Target", targets[e], [shape, e] (P& x) -> auto& { return shape (x).sourceTarget[e]; }, "The control of the pad's engine that this LFO moves. Attack and Click only show on the next hit");
     }
+    // LFO 2 and up for a drum machine, all at once, after everything else.
+    void addDrumLfos (const juce::StringArray& drums, const juce::StringArray& values, std::vector<juce::StringArray> knobs)
+    {
+        drumKnobs = std::move (knobs);
+        const size_t first = params.size();
+        for (int n = 0; n < lfoCount; ++n)
+        {
+            const auto id = lfoId (n), title = lfoTitle (n);
+            const auto f = lfoField (n);
+            lfoBasics (id, title, f);
+            lfoTimes (id, title, f);
+            choice (id + "Module", title + "Module", "Module", { "Aliasing", "Filter", "Drum", "LFO" }, [f] (P& x) -> auto& { return f (x).module; }, "What this LFO moves. Aliasing and Filter: the ones for all drums. Drum: one drum's own controls. LFO: another LFO");
+            setters.back() = [this, f] (P& x, float v) { f (x).module = moduleFrom (v); };
+            getters.back() = [f] (P& x) { const int m = f (x).module; return m == S::AliasLfo::source ? 2.0f : m == S::AliasLfo::otherLfo ? 3.0f : (float) m; };
+            choice (id + "FilterTarget", title + "Filter Target", "Target", { "Cutoff", "Resonance" }, [f] (P& x) -> auto& { return f (x).filterTarget; }, "The filter control that this LFO moves. The filter must be on");
+            choice (id + "Drum", title + "Drum", "Drum", drums, [f] (P& x) -> auto& { return f (x).op; }, "The drum that this LFO moves");
+            choice (id + "DrumTarget", title + "Drum Target", "Target", values, [f] (P& x) -> auto& { return f (x).sourceTarget[0]; }, "The control of that drum. Those it doesn't have are greyed out. Attack, Click, Noise and the digital drums' Tune and Decay show on the next hit");
+            lfoLinks (id, title, f);
+            addLfoPanel (n);
+        }
+        since (first, 13);
+        addAliasOneWay();
+    }
+    // Puts a control that came later beside the one it belongs with.
+    void showAfter (const juce::String& neighbour, const juce::String& id)
+    {
+        for (auto& c : columns) for (auto& row : c.advanced) for (auto& panel : row)
+            if (const int at = panel.ids.indexOf (neighbour); at >= 0) panel.ids.insert (at + 1, id);
+    }
+    template <typename F> void addAliasOneWay (const juce::String& id, const juce::String& title, F shape)
+    {
+        toggle (id + "AliasOneWay", title + "Aliasing One Way", "One Way", SHAPE (aliasOneWay), "On: the LFO moves the aliasing to one side of the knob's setting, and Mix between none and its knob. Off: it swings both ways from the knob, by up to half its range, and goes flat where the knob runs out. Set Mix, Crush Rate or Bits to the middle first");
+        params.back().since = 13;
+        showAfter (indexOf (id + "OneWay") >= 0 ? id + "OneWay" : id + "Attack", id + "AliasOneWay");
+    }
+    void addAliasOneWay() { for (int n = 0; n < lfoCount; ++n) addAliasOneWay (lfoId (n), lfoTitle (n), lfoField (n)); }
     void addLfoPanel (int n) { columns.back().advanced.push_back ({ lfoPanel (n, 0) }); }
     PanelSpec lfoPanel (int n, int pad)
     {
         const auto id = prefix (pad) + lfoId (n);
         juce::StringArray controls;
-        for (auto* c : { "Module", "Op", "Lfo", "Target", "FilterTarget", "OpTarget", "AnalogTarget", "FmTarget", "DigitalTarget", "LfoTarget", "Shape", "Rate", "Amount", "Delay", "Attack", "OneWay", "Sync" }) controls.add (id + c);
-        if (isKit) for (int i = controls.size(); --i >= 0;) if (indexOf (controls[i]) < 0) controls.remove (i);
-        return { lfoTitle (n).trimEnd(), lfoColour, controls, -1, [this, n, pad] (const ValueOf& v) { return lfoView ((size_t) n, within (v, pad), pad); },
+        for (auto* c : { "Module", "Op", "Drum", "Lfo", "Target", "FilterTarget", "DrumTarget", "OpTarget", "AnalogTarget", "FmTarget", "DigitalTarget", "LfoTarget", "Shape", "Rate", "Amount", "Delay", "Attack", "OneWay", "Sync" }) controls.add (id + c);
+        if (isKit || ! drumKnobs.empty()) for (int i = controls.size(); --i >= 0;) if (indexOf (controls[i]) < 0) controls.remove (i);
+        PanelSpec panel { lfoTitle (n).trimEnd(), lfoColour, controls, -1, [this, n, pad] (const ValueOf& v) { return lfoView ((size_t) n, within (v, pad), pad); },
             [this, n, pad, own = prefix (pad).length()] (const juce::String& control, const ValueOf& values)
             {
                 using L = S::AliasLfo;
@@ -517,9 +575,14 @@ public:
                 const int module = moduleFrom (v (id + "Module"));
                 const auto is = [&] (const char* c) { return plain == id + c; };
                 for (int e = 0; e < 3; ++e) if (is (sourceMenus[e])) return module == L::source && engineOf (v) == e;
-                return is ("Target") ? module == L::aliasing : is ("FilterTarget") ? module == L::filter : is ("Op") || is ("OpTarget") ? module == L::oper : is ("Lfo") || is ("LfoTarget") ? module == L::otherLfo
+                if (is ("Drum") || is ("DrumTarget")) return module == L::source;
+                if (is ("PadTarget")) return module == L::place;
+                return is ("Target") || is ("AliasOneWay") ? module == L::aliasing : is ("FilterTarget") ? module == L::filter : is ("Op") || is ("OpTarget") ? module == L::oper : is ("Lfo") || is ("LfoTarget") ? module == L::otherLfo
                      : is ("OneWay") ? module != L::aliasing && ! (module == L::oper && juce::roundToInt (v (id + "OpTarget")) == L::level) : true;
             }, n };
+        if (! drumKnobs.empty())
+            panel.allows = [this, id] (const juce::String& control, int item, const ValueOf& v) { return control != id + "DrumTarget" || drumKnobs[(size_t) juce::roundToInt (v (id + "Drum"))][item].isNotEmpty(); };
+        return panel;
     }
     // A drum's first LFO: its wave, what it reaches, and why it doesn't if the filter is off. 'pad' is for kits, whose engine says where it is.
     PanelSpec drumLfoPanel (const juce::String& title, const juce::StringArray& ids, const juce::String& pre, int pad = 0) const
@@ -559,6 +622,14 @@ public:
             return view;
         } };
     }
+    // Why moving this control of one drum's effects does nothing, if so.
+    juce::String drumEffectOff (const juce::String& knob, const ValueOf& v) const
+    {
+        if (drumKnobs.empty() || ! knob.containsChar ('_')) return {};
+        const auto pre = knob.upToLastOccurrenceOf ("_", true, false), what = knob.substring (pre.length());
+        if ((what == "cutoff" || what == "resonance") && v (pre + "filterType") < 0.5f) return "turn on its filter";
+        return what == "drive" && v (pre + "overflow") < 0.5f ? juce::String ("turn on its Overflow") : juce::String();
+    }
     // What the target really does, from the bottom of its range to the top. The same length of time at any rate, so that
     // rates can be compared; only a long Delay and Attack need more.
     EnvelopeView lfoView (size_t n, const ValueOf& v, int pad) const
@@ -571,7 +642,7 @@ public:
                          : o.target == L::crushRate ? std::log10 (v ("crushRate") / 500.0f) * 0.5f : o.target == L::crushBits ? (v ("crushBits") - 1.0f) / 15.0f : 0.5f;
         const float direction = o.target == L::crushRate || o.target == L::crushBits ? -1.0f : 1.0f;
         const float low = o.target == L::clock ? 0.05f : 0.0f, high = o.target == L::clock ? 2.0f : 1.0f;
-        const auto reachAliasing = [&] (float add, float fade = 1.0f) { return std::clamp (o.target == L::mix ? base * (1.0f - fade * std::max (0.0f, o.amount) + fade * add) : base + direction * fade * add, low, high) / high; };
+        const auto reachAliasing = [&] (float add, float fade = 1.0f) { return std::clamp (o.target == L::mix && o.goesOneWay() ? base * (1.0f - fade * std::max (0.0f, o.amount) + fade * add) : base + direction * fade * add, low, high) / high; };
 
         // Anything else: where the knob goes. A pitch has the whole height to itself, however small the movement.
         const auto knob = knobFor (o);
@@ -586,12 +657,13 @@ public:
                 return std::clamp (! oneWay ? 0.5f + 0.5f * x : o.amount < 0.0f ? 1.0f + x : x, 0.0f, 1.0f);
             }
             if (depths) return std::clamp (0.5f + 0.5f * change, 0.0f, 1.0f);
+            if (knob.isEmpty() && o.module == L::source) return 0.5f;
             if (knob.isEmpty()) return std::clamp (1.0f - change, 0.0f, 1.0f);          // the YM2413's carrier, which starts at full level
             const auto& d = def (knob);
             const float x = isOctaves (knob) ? std::log (valueAt (change) / d.min) / std::log (d.max / d.min) : (valueAt (change) - d.min) / (d.max - d.min);
             return d.reversed ? 1.0f - x : x;
         };
-        const auto offset = [&] (float phase, float held) { return aliasing ? psr::AliasModulation::offset (o, phase, held) : psr::AliasModulation::change (o, phase, held); };
+        const auto offset = [&] (float phase, float held) { return psr::AliasModulation::change (o, phase, held); };
         const auto reach = [&] (float add, float fade = 1.0f) { return aliasing ? reachAliasing (add, fade) : reachOther (add * fade); };
         const float to = oneWay ? (o.movesPitch() ? o.semitones() : o.amount) : o.movesPitch() ? semitones : 0.5f * std::abs (o.amount), from = oneWay ? 0.0f : -to;
         const bool moves = std::abs (reach (to) - reach (from)) > 1e-4f;
@@ -612,13 +684,14 @@ public:
             const auto idle = [&]                               // why moving another LFO does nothing
             {
                 if (o.module != L::otherLfo) return false;
-                if (o.lfo == 0) return v ("lfoPitch") + v ("lfoFilter") + v ("lfoAmp") <= 0.0f;
+                if (o.lfo == 0) return (has ("lfoPitch") ? v ("lfoPitch") : 0.0f) + v ("lfoFilter") + v ("lfoAmp") <= 0.0f;
                 return v (lfoId (o.lfo - 1) + "On") > 0.5f && o.lfoTarget == L::lfoSpeed && v (lfoId (o.lfo - 1) + "Amount") == 0.0f && ! amountMoves ((size_t) o.lfo - 1, v);
             };
-            view.why = o.amount == 0.0f && ! driven ? "turn up Amount" : o.module == L::otherLfo && o.lfo > 0 && v (lfoId (o.lfo - 1) + "On") < 0.5f ? "add " + other + " first" : idle() ? "turn up " + other : o.module == L::filter && v ("filterType") < 0.5f ? "turn on the filter"
-                     : o.module == L::source && o.op == PadParams::fm && o.sourceTarget[PadParams::fm] >= PadParams::modLevel && v ("fmType") > 0.5f ? "needs 2-operator" : moves || driven ? "" : ! oneWay ? "turn up Amount" : (o.amount > 0.0f) == level ? "turn the target up" : "turn the target down";
+            view.why = o.module == L::source && knob.isEmpty() ? "this drum has none" : drumEffectOff (knob, v).isNotEmpty() ? drumEffectOff (knob, v) : o.amount == 0.0f && ! driven ? "turn up Amount" : o.module == L::otherLfo && o.lfo > 0 && v (lfoId (o.lfo - 1) + "On") < 0.5f ? "add " + other + " first" : idle() ? "turn up " + other : o.module == L::filter && v ("filterType") < 0.5f ? "turn on the filter"
+                     : isKit && o.module == L::source && o.op == PadParams::fm && o.sourceTarget[PadParams::fm] >= PadParams::modLevel && v ("fmType") > 0.5f ? "needs 2-operator" : moves || driven ? "" : ! oneWay ? "turn up Amount" : (o.amount > 0.0f) == level ? "turn the target up" : "turn the target down";
             if (o.movesPitch())      view.note = (oneWay ? juce::String (o.amount < 0.0f ? "-" : "+") : juce::String::fromUTF8 ("\xc2\xb1")) + juce::String (semitones, 2) + " st";
             else if (depths)         view.note = juce::String (juce::roundToInt (100.0f * (1.0f + std::min (from, to)))) + " to " + juce::String (juce::roundToInt (100.0f * (1.0f + std::max (from, to)))) + " %";
+            else if (knob.isEmpty() && o.module == L::source) view.note = {};
             else if (knob.isEmpty()) view.note = "down to " + juce::String (juce::roundToInt (-48.0f * to)) + " dB";
             else
             {
@@ -626,12 +699,17 @@ public:
                 const bool up = reach (to) >= reach (from);
                 const auto say = [&] (float change) { const float x = valueAt (change); return d.text (knob == "cutoff" ? std::round (x) : x); };
                 view.note = say (up ? from : to) + " to " + say (up ? to : from);
-                const float wanted = isOctaves (knob) ? 10.0f * std::abs (to) / std::log2 (d.max / d.min) : std::abs (to);
-                if (std::abs (reach (to) - reach (0)) < wanted - 0.07f || (! oneWay && std::abs (reach (from) - reach (0)) < wanted - 0.07f)) view.note << ", cut off";
+                if (! drumKnobs.empty() && o.module == L::source)   // still at the end of its range with a fifth less
+                {
+                    const auto flat = [&] (float change) { const float x = valueAt (change); return std::abs (change) > 0.0f && (x <= d.min || x >= d.max) && valueAt (0.8f * change) == x; };
+                    if (flat (to) || flat (from)) view.note << ", cut off";
+                }
+                else if (const float wanted = isOctaves (knob) ? 10.0f * std::abs (to) / std::log2 (d.max / d.min) : std::abs (to);
+                    std::abs (reach (to) - reach (0)) < wanted - 0.07f || (! oneWay && std::abs (reach (from) - reach (0)) < wanted - 0.07f)) view.note << ", cut off";
             }
             if (driven && o.amount == 0.0f) view.note = "Amount is moved";
         }
-        else view.why = o.target == L::none ? "choose a target" : isKit && engineOf (v) == PadParams::analog && (o.target == L::clock || o.target == L::leak) ? "needs FM or Digital" : o.amount == 0.0f && ! driven ? "turn up Amount" : ! moves && ! driven ? (o.target == L::mix ? "turn up Mix" : o.amount * direction > 0.0f ? "turn the target down" : "turn the target up")
+        else view.why = o.target == L::none ? "choose a target" : isKit && engineOf (v) == PadParams::analog && (o.target == L::clock || o.target == L::leak) ? "needs FM or Digital" : (o.target == L::clock || o.target == L::leak) && has ("digitalLevel") && v ("digitalLevel") < -59.9f ? "turn up Digital" : o.amount == 0.0f && ! driven ? "turn up Amount" : ! moves && ! driven ? (o.target == L::mix ? "turn up Mix" : o.amount * direction > 0.0f ? "turn the target down" : "turn the target up")
                  : o.target == L::jitter && v ("crushRate") >= 49999.0f && ! aliasLfoTo (v, L::crushRate) ? "needs Crush Rate" : o.target == L::leak && v ("resample") > 0.5f ? "needs Clean output" : o.target == L::mix && ! aliases (v) ? "no aliasing set" : "";
         view.amount = view.why.isEmpty() ? 1.0f : 0.0f;
 
@@ -784,6 +862,7 @@ std::unique_ptr<Instrument> makeYm2413()
     i->columns.back().main.insert (0, "");                      // keeps the master Level at the bottom, beside Mod Level
 
     i->addLfoAttack();
+    i->addAliasOneWay();
     for (auto& voice : opllRom)
     {
         auto p = i->initial;
@@ -867,6 +946,7 @@ std::unique_ptr<Instrument> makeYm3806()
     i->columns.back().main.insert (0, "");                      // keeps the master Level beside the operators'
 
     i->addLfoAttack();
+    i->addAliasOneWay();
     for (auto& voice : opqPresets) { auto p = i->initial; p.patch = voice.patch; i->patch (voice.name, p); }
     const auto variant = [&] (const char* name, size_t from, auto edit) { auto p = i->initial; p.patch = opqPresets[from].patch; edit (p); i->patch (name, p); };
     variant ("Alias: Underclocked Bell", 8, [] (P& p) { p.shape.chipClock = 25; p.shape.spread = 0.6f; });
@@ -937,6 +1017,7 @@ std::unique_ptr<Instrument> makeRhythmic6()
     // The ten panel names are the real ones; which wave and envelope each used is inferred.
     struct Preset { const char* name; int wave, envelope; bool sustain; };
     i->addLfoAttack();
+    i->addAliasOneWay();
     for (auto& x : { Preset { "Organ", 1, 3, false }, { "Music Box", 2, 0, false }, { "Oboe", 4, 1, false }, { "Guitar", 3, 0, false }, { "Trumpet", 0, 2, false },
                      { "Clarinet", 2, 1, false }, { "Violin", 0, 1, false }, { "Harpsichord", 4, 0, false }, { "Accordion", 1, 1, false }, { "Piano", 3, 2, true } })
     {
@@ -1013,6 +1094,18 @@ std::unique_ptr<Instrument> makeFmDrums()
     i->addDrumEffects ("HIGH TOM", P::tomHighFx, "tomHigh", "High Tom", "tom");
 
     i->addLfoAttack();
+    {
+        std::vector<juce::StringArray> knobs;                   // as FmDrumParams::move has them
+        for (const juce::String drum : { "kick", "kickMod", "snare", "tomLow", "tom", "tomHigh", "hat", "cymbal" })
+        {
+            juce::StringArray row;
+            for (const char* what : { "Tune", "Level", "Mult", "Attack", "Decay", "Sustain", "Release", "Feedback", "_cutoff", "_resonance", "_crushRate", "_crushBits", "_drive", "_crushMix" })
+                row.add (i->indexOf (drum + what) >= 0 && drum + what != "snareMult" ? drum + what : juce::String());      // the chip makes its snare from the hat's phase
+            knobs.push_back (row);
+        }
+        i->addDrumLfos ({ "Kick", "Kick Mod", "Snare", "Low Tom", "Mid Tom", "High Tom", "Hat", "Cymbal" },
+                        { "Tune", "Level", "Multiple", "Attack", "Decay", "Sustain", "Release", "Feedback", "Cutoff", "Resonance", "Crush Rate", "Bits", "Drive", "Crush Mix" }, std::move (knobs));
+    }
     const auto variant = [&] (const char* name, auto edit) { auto p = i->initial; edit (p); i->patch (name, p); };
     variant ("YM2413 Kit", [] (P&) {});
     variant ("Tight Kit", [] (P& p) { p.kick.decay = 10; p.snare.decay = 10; p.snare.release = 10; p.cymbal.release = 8; p.kickTune = 3; });
@@ -1114,6 +1207,19 @@ std::unique_ptr<Instrument> makeRhythmicDrums()
     i->addDrumEffects ("HIGH TOM", P::tomHighFx, "tomHigh", "High Tom", "toms");
 
     i->addLfoAttack();
+    {
+        std::vector<juce::StringArray> knobs {                  // as RhythmicDrumParams::move has them
+            { "kickTune", "kickDecay", "kickLevel", "kickSweep", "kickSweepTime", "kickClick", "", "", "", "", "dKick", "dKickDecay", "" },
+            { "snareTune", "snareNoiseDecay", "snareLevel", "", "", "", "snareNoise", "snareDecay", "snareTone", "", "dSnare", "dSnareDecay", "" },
+            { "tomLowTune", "tomLowDecay", "tomLowLevel", "tomLowSweep", "", "", "", "", "", "", "dCongaLow", "dCongaLowDecay", "" },
+            { "tomTune", "tomDecay", "tomLevel", "tomSweep", "", "", "", "", "", "", "dConga", "dCongaDecay", "" },
+            { "tomHighTune", "tomHighDecay", "tomHighLevel", "tomHighSweep", "", "", "", "", "", "", "dCongaHigh", "dCongaHighDecay", "" },
+            { "", "hatClosed", "hatLevel", "", "", "", "", "", "hatTone", "hatOpen", "", "dClosed", "dOpen" } };
+        const char* effects[] = { "kick", "snare", "tomLow", "toms", "tomHigh", "hats" };
+        for (size_t d = 0; d < knobs.size(); ++d) for (const char* what : { "_cutoff", "_resonance", "_crushRate", "_crushBits", "_drive", "_crushMix" }) knobs[d].add (juce::String (effects[d]) + what);
+        i->addDrumLfos ({ "Kick", "Snare", "Low Tom", "Mid Tom", "High Tom", "Hats" },
+                        { "Tune", "Decay", "Level", "Sweep", "Sweep Time", "Click", "Noise", "Body", "Tone", "Open Decay", "Digital Tune", "Digital Decay", "Digital Open", "Cutoff", "Resonance", "Crush Rate", "Bits", "Drive", "Crush Mix" }, std::move (knobs));
+    }
     const auto variant = [&] (const char* name, auto edit) { auto p = i->initial; edit (p); i->patch (name, p); };
     variant ("Analog Kit", [] (P&) {});
     variant ("Digital Kit", [] (P& p) { p.analogLevel = -60; p.digitalLevel = 0; });
@@ -1309,6 +1415,23 @@ std::unique_ptr<Instrument> makeDrumDesigner()
     i->number ("keyNoise", "Noise Follow", "Noise", 0, 1, 0.5f, "", [] (P& p) -> auto& { return p.noiseFollow; }, "How far the noise moves with the key, on Analog and Digital pads. 0 %: the same hiss on every key. 100 %: an octave for an octave. FM noise always moves with its tone").percent = true;
     i->number ("keyFilter", "Filter Follow", "Filter", 0, 1, 0.5f, "", [] (P& p) -> auto& { return p.filterFollow; }, "How far every Cutoff moves with the key, All Pads' included. 0 %: not at all. 100 %: an octave for an octave").percent = true;
     i->since ((size_t) i->keyFirst, 12);
+    i->soundBlocks.push_back ({ "LFO", (int) i->params.size() });
+    for (int n = 0; n <= numPads; ++n)
+    {
+        const bool whole = n < numPads;
+        const size_t first = i->params.size();
+        for (int m = 0; m < i->lfoCount; ++m)
+        {
+            const auto field = [n, m, whole] (P& p) -> auto& { return (whole ? p.pads[(size_t) n].shape : p.all).aliasLfos[(size_t) m]; };
+            const auto id = i->prefix (n) + Instrument::lfoId (m), title = (whole ? "P" + juce::String (n + 1) + " " : juce::String ("All Pads ")) + i->lfoTitle (m);
+            i->addAliasOneWay (id, title, field);
+            if (! whole) continue;
+            i->choice (id + "PadTarget", title + "Pad Target", "Target", { "Level", "Pan", "Sweep", "Sweep Time", "Amp Attack", "Amp Hold", "Amp Decay", "Amp Release" }, [field] (P& p) -> auto& { return field (p).placeTarget; }, "What the LFO moves on this pad. Attack and Hold show on the next hit");
+            i->showAfter (id + "DigitalTarget", id + "PadTarget");
+        }
+        i->since (first, 13);
+        if (n == 0) i->soundBlocks.back().size = (int) (i->params.size() - first);
+    }
     i->keyPanel = PanelSpec { "KEYBOARD", pitchColour, { "keyRoot", "keyNoise", "keyFilter" } };
 
     // ---- Factory sounds

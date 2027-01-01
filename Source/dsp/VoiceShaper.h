@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include "Resampler.h"
@@ -52,20 +53,22 @@ struct ShapeParams
     {
         enum Target { none, mix, clock, leak, jitter, crushRate, crushBits };
         int target = none, shape = triangle;    // target: while module is aliasing
-        enum Module { aliasing, filter, pitch, oper, otherLfo, source };      // source: a drum pad's engine
+        enum Module { aliasing, filter, pitch, oper, otherLfo, source, place };      // source: a drum pad's engine, or one drum of a drum machine, 'op'; place: a pad's level, pan and envelopes
         enum OpTarget { multiple, opPitch, level, attackTime, decayTime, sustainLevel, releaseTime, detune, sustainFade };
         enum LfoTarget { lfoSpeed, lfoDepth };
         int lfo = 0, lfoTarget = lfoSpeed;      // lfo 0 is the one above, the others are aliasLfos[lfo - 1]. It may be this one
         bool on = true;
         bool oneWay = false;                    // from the knob to one side of it, as on the aliasing controls, instead of both ways
         int module = aliasing, filterTarget = 0, op = 0, opTarget = multiple;              // filterTarget: cutoff, resonance
-        std::array<int, 3> sourceTarget {};     // one for each engine the pad can have
+        std::array<int, 3> sourceTarget {};     // one for each engine the pad can have; a drum machine uses the first
+        int placeTarget = 0;
+        bool aliasOneWay = true;                // the same as oneWay, for the aliasing controls
         float rate = 1.0f, amount = 0.5f;
         bool movesPitch() const { return module == pitch || (module == oper && opTarget == opPitch); }
         float semitones() const { return 24.0f * amount * amount * amount; }               // fine at the low end, for vibrato
         bool sync = false;                      // on: every note restarts it
         float delayMs = 0.0f, attackMs = 0.0f;  // stays at the knob's value, then fades in. Without sync, only from a note played in silence
-        bool goesOneWay() const { return oneWay || module == aliasing || (module == oper && opTarget == level); }
+        bool goesOneWay() const { return module == aliasing ? aliasOneWay : oneWay || (module == oper && opTarget == level); }
         bool reaches (int aliasingTarget) const { return on && module == aliasing && target == aliasingTarget; }
         float fade (float ms) const { return ms < delayMs ? 0.0f : ms - delayMs >= attackMs ? 1.0f : (ms - delayMs) / attackMs; }
     };
@@ -89,6 +92,16 @@ inline float protect (float x)
     if (a <= 0.8f) return x;
     const float y = 0.8f + 0.2f * (1.0f - std::exp (-(a - 0.8f) * 5.0f));
     return x < 0.0f ? -y : y;
+}
+
+// What an LFO does to a knob. 'change' is a share of its range.
+namespace knob
+{
+    inline void add (float& x, float change, float lo, float hi)  { x = std::clamp (x + change * (hi - lo), lo, hi); }
+    inline void octaves (float& x, float by, float lo, float hi)  { x = std::clamp (x * std::exp2 (by), lo, hi); }
+    inline void step (int& x, float change, int lo, int hi)       { x = (int) std::round (std::clamp ((float) x + change * (float) (hi - lo), (float) lo, (float) hi)); }
+    // An attenuation or rate that counts the other way; an attack never gets as slow as silence.
+    inline void attack (int& x, float change, int fastest)        { const int slowest = std::min (x, 1); step (x, -change, 0, fastest); x = std::max (x, slowest); }
 }
 
 inline float lfoValue (int shape, float p, float held)          // -1 to 1
@@ -149,7 +162,7 @@ public:
                     while (same < i && (ops[same].op != o.op || ops[same].target != o.opTarget)) ++same;
                     if (same < i) ops[same].change += x; else ops[i] = { o.op, o.opTarget, x };
                 }
-                else if (o.module == ShapeParams::AliasLfo::source) ops[i] = { 0, (int) i, x };
+                else if (o.module == ShapeParams::AliasLfo::source || o.module == ShapeParams::AliasLfo::place) ops[i] = { o.op, (int) i, x };
                 else if (o.module == ShapeParams::AliasLfo::otherLfo)
                 {
                     auto& to = push[(size_t) std::clamp (o.lfo, 0, (int) N)];
@@ -159,10 +172,10 @@ public:
                 else                                             p.resonance = std::clamp (p.resonance + x, 0.0f, 1.0f);
             }
             o.amount *= fade;
-            const float add = offset (o, phase[i], held[i]);
+            const float add = change (o, phase[i], held[i]);
             switch (o.module == ShapeParams::AliasLfo::aliasing ? o.target : ShapeParams::AliasLfo::none)
             {
-                case ShapeParams::AliasLfo::mix:    p.crushMix *= 1.0f - std::max (0.0f, o.amount) + add; break;
+                case ShapeParams::AliasLfo::mix:    p.crushMix = o.goesOneWay() ? p.crushMix * (1.0f - std::max (0.0f, o.amount) + add) : std::clamp (p.crushMix + add, 0.0f, 1.0f); break;
                 case ShapeParams::AliasLfo::clock:  p.chipClock = std::clamp (p.chipClock + 100.0f * add, 5.0f, 200.0f); break;
                 case ShapeParams::AliasLfo::leak:   p.leak = std::clamp (p.leak + add, 0.0f, 1.0f); break;
                 case ShapeParams::AliasLfo::jitter: p.crushJitter = std::clamp (p.crushJitter + add, 0.0f, 1.0f); break;
@@ -187,7 +200,7 @@ public:
         }
         return p;
     }
-    // For everything but aliasing: semitones for a pitch, otherwise a share of the knob's range. Swings both ways by up to
+    // Semitones for a pitch, otherwise a share of the knob's range. Swings both ways by up to
     // half of it, or with oneWay from the knob to one side by up to all of it. Levels: they go down from the knob, by up to all of it, or up if the amount is negative.
     static float change (const ShapeParams::AliasLfo& o, float phase, float held)
     {
@@ -500,5 +513,37 @@ private:
     int filterType = 0, overflow = 0;
     bool prefilter = false, linked = false, mixSmooth = false;
     uint32_t random = 0x1234567u;
+};
+
+// Where the envelopes and LFOs have taken things, for the display. Any thread may ask.
+class LiveShape
+{
+public:
+    bool awake() const { return running.load (std::memory_order_relaxed); }
+    float control (int target) const { return load (controls, (size_t) target); }              // as AliasLfo::Target, and 0 for the filter's cutoff
+    VoiceShaper<1>::MixEnvelope mixEnvelope() const { return { (int) load (mix, 0), load (mix, 1), load (mix, 2) }; }
+    VoiceShaper<1>::LfoState lfo1() const { return { load (first, 0), load (first, 1), load (first, 2) }; }
+    AliasModulation::Position lfo (size_t i) const { const auto& x = lfos[i]; return { load (x, 0), load (x, 1), load (x, 2), load (x, 3), load (x, 4) }; }
+
+    void sleep() { running.store (false, std::memory_order_relaxed); }
+    void showLfos (const AliasModulation& m) { for (size_t i = 0; i < lfos.size(); ++i) { const auto o = m.position (i); store (lfos[i], { o.ms, o.cycles, o.phase, o.held, o.amount }); } }
+    template <int N> void show (const VoiceShaper<N>& shaper, const AliasModulation& m, const ShapeParams& s)
+    {
+        showLfos (m);
+        const auto e = shaper.mixEnvelope (0);
+        const auto o = shaper.lfo (0);
+        store (mix, { (float) e.stage, e.ms, e.level });
+        store (first, { o.ms, o.phase, o.held });
+        store (controls, { shaper.cutoff (0), shaper.mix (0), s.chipClock, s.leak, s.crushJitter, s.crushRate, std::clamp ((float) s.crushBits - s.bitsLost, 1.0f, 16.0f) });
+        running.store (true, std::memory_order_relaxed);
+    }
+
+private:
+    template <size_t M> static void store (std::array<std::atomic<float>, M>& to, std::initializer_list<float> from) { size_t i = 0; for (float x : from) to[i++].store (x, std::memory_order_relaxed); }
+    template <size_t M> static float load (const std::array<std::atomic<float>, M>& from, size_t i) { return from[i].load (std::memory_order_relaxed); }
+    std::array<std::array<std::atomic<float>, 5>, ShapeParams::moreLfos> lfos {};
+    std::array<std::atomic<float>, 3> mix {}, first {};
+    std::array<std::atomic<float>, 7> controls {};
+    std::atomic<bool> running { false };
 };
 } // namespace psr

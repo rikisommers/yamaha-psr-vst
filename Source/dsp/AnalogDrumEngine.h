@@ -58,13 +58,14 @@ public:
         const auto& p = params;
         switch (d)
         {
-            case Drum::kick:      kick.trigger (rate, p.kickTune, std::max (p.kickTune, p.kickSweep), v); break;
-            case Drum::snare:     snare.trigger (rate, p.snareTune, p.snareTune * 1.5f, v * 0.8f); snareNoise.trigger (v * p.snareNoise, p.snareNoiseMs); break;
-            case Drum::rim:       snare.trigger (rate, p.snareTune * 2.5f, p.snareTune * 2.5f, v * 0.8f); break;
+            case Drum::kick:      tunedTo[0] = p.kickTune; kick.trigger (rate, p.kickTune, std::max (p.kickTune, p.kickSweep), v); break;
+            case Drum::snare:     tunedTo[1] = p.snareTune; snare.trigger (rate, p.snareTune, p.snareTune * 1.5f, v * 0.8f); snareNoise.trigger (v * p.snareNoise, p.snareNoiseMs); break;
+            case Drum::rim:       tunedTo[1] = p.snareTune; snare.trigger (rate, p.snareTune * 2.5f, p.snareTune * 2.5f, v * 0.8f); break;
             case Drum::clap:      snareNoise.trigger (v, p.snareNoiseMs * 1.4f); break;
             case Drum::tomLow: case Drum::tomMid: case Drum::tomHigh:
             {
                 const auto t = (size_t) d - (size_t) Drum::tomLow;
+                tunedTo[2 + t] = p.toms[t].tune;
                 toms[t].trigger (rate, p.toms[t].tune, p.toms[t].tune * p.toms[t].sweep, v);
                 break;
             }
@@ -73,6 +74,15 @@ public:
             case Drum::cymbal:    hat.trigger (v, p.hatOpenMs * 3.0f); break;
             case Drum::none:      break;
         }
+    }
+
+    // With an LFO on a drum's tuning, what is already ringing goes along.
+    void follow (const AnalogDrumParams& p)
+    {
+        const auto to = [] (BridgedT& drum, float& tuned, float hz) { if (hz != tuned && tuned > 0.0f) { drum.retune (drum.target * hz / tuned); tuned = hz; } };
+        to (kick, tunedTo[0], p.kickTune);
+        to (snare, tunedTo[1], p.snareTune);
+        for (size_t t = 0; t < 3; ++t) to (toms[t], tunedTo[2 + t], p.toms[t].tune);
     }
 
     void update (const AnalogDrumParams& p)
@@ -168,6 +178,7 @@ private:
     AnalogDrumParams params;
     BridgedT kick, snare;
     std::array<BridgedT, 3> toms {};
+    std::array<float, 5> tunedTo {};                            // kick, snare, toms, when they were last hit
     NoiseVca snareNoise, hat;
     LfsrNoise noise;
     float rate = 48000.0f, noiseStep = 0.5f;

@@ -93,6 +93,13 @@ public:
         startTimerHz (30);
     }
 
+    // Greys out the items of a menu that mean nothing at the moment.
+    void allow (const std::function<bool (int)>& allowed)
+    {
+        if (auto* box = dynamic_cast<juce::ComboBox*> (widget.get()))
+            for (int i = 0; i < box->getNumItems(); ++i) if (const bool ok = allowed (i); ok != box->isItemEnabled (i + 1)) box->setItemEnabled (i + 1, ok);
+    }
+
     const float weight;
 
 private:
@@ -313,7 +320,7 @@ private:
 class Panel : public juce::Component, private juce::Timer
 {
 public:
-    Panel (PsrProcessor& p, const PanelSpec& spec) : title (spec.title), accent (spec.colour), ids (spec.ids), shows (spec.shows), value ([&p] (const juce::String& id) { return p.state.getRawParameterValue (id)->load(); })
+    Panel (PsrProcessor& p, const PanelSpec& spec) : title (spec.title), accent (spec.colour), ids (spec.ids), shows (spec.shows), allows (spec.allows), value ([&p] (const juce::String& id) { return p.state.getRawParameterValue (id)->load(); })
     {
         for (auto& id : spec.ids)
         {
@@ -382,12 +389,14 @@ private:
         for (int i = 0; i < ids.size(); ++i)
             if (const bool show = shows (ids[i], value); show != controls[i]->isVisible()) { controls[i]->setVisible (show); changed = true; }
         if (changed) resized();
+        if (allows) for (int i = 0; i < ids.size(); ++i) controls[i]->allow ([&] (int item) { return allows (ids[i], item, value); });
     }
 
     juce::String title;
     juce::Colour accent;
     const juce::StringArray ids;
     const std::function<bool (const juce::String&, const ValueOf&)> shows;
+    const std::function<bool (const juce::String&, int, const ValueOf&)> allows;
     const ValueOf value;
     static constexpr float graphWeight = 2.2f;
     juce::OwnedArray<Control> controls;

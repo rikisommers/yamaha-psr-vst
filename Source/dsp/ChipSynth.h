@@ -133,7 +133,7 @@ private:
         show (L::leak, s.leak);
         show (L::jitter, s.crushJitter);
         show (L::crushRate, s.crushRate);
-        show (L::crushBits, std::max (1.0f, (float) s.crushBits - s.bitsLost));
+        show (L::crushBits, std::clamp ((float) s.crushBits - s.bitsLost, 1.0f, 16.0f));
         for (int v = 0; v < N; ++v)
             if (used[(size_t) v]) core.setPitch (v, shaper.pitch (v));
 

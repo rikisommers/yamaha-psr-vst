@@ -39,7 +39,8 @@ using EnvelopeGraph = std::function<EnvelopeView (const ValueOf&)>;
 struct PanelSpec { juce::String title; juce::Colour colour; juce::StringArray ids; int engine = -1; EnvelopeGraph graph {};      // engine: only shown while the pad uses it
                    std::function<bool (const juce::String& id, const ValueOf&)> shows {};
                    int lfo = -1;                               // 0 for LFO 2 and so on: one that can be added, removed and folded away
-                   std::function<bool (const ValueOf&)> when {}; };           // the whole panel is only shown then
+                   std::function<bool (const ValueOf&)> when {};
+                   std::function<bool (const juce::String& id, int item, const ValueOf&)> allows {}; };     // false greys out an item of a menu           // the whole panel is only shown then
 using RowSpec = std::vector<PanelSpec>;
 
 // One column per drum, pad, operator or section: its main controls in a stack, any trigger pads,
@@ -83,7 +84,7 @@ public:
     // a block make up a sound; the rest (note, choke, pan) belong to the pad's place in the kit.
     int pads = 0, padStride = 0, soundSize = 0;
     // Parameters that sounds gained later come after all the others, in blocks: 'size' for each pad and then those for
-    // all pads, so that hosts keep the order of the older ones. From keyFirst on they are the kit's again.
+    // all pads, so that hosts keep the order of the older ones. Those for playing the kit across the keys begin at keyFirst, between two blocks.
     struct SoundBlock { juce::String name; int first = 0, size = 0; };
     std::vector<SoundBlock> soundBlocks;
     int keyFirst = 0;

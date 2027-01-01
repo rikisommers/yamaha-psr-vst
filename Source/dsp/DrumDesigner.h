@@ -3,7 +3,6 @@
 // The mix of all pads then goes through one more crusher, filter and set of LFOs, so they can distort together.
 // As a kit each pad has its own note; as a keyboard the whole kit is one instrument, played at any pitch.
 #pragma once
-#include <atomic>
 #include "AnalogDrumEngine.h"
 #include "FmChips.h"
 #include "VoiceShaper.h"
@@ -45,17 +44,33 @@ struct PadParams
     enum AnalogTarget { toneTarget, toneDecayTarget, clickTarget, noiseTarget, noiseDecayTarget, noiseToneTarget, noiseClockTarget };
     enum FmTarget { opMult, opAttack, opDecay, opSustain, opRelease, modLevel, modMult, modAttack, modDecay, modSustain, modRelease, feedbackTarget };
     enum DigitalTarget { chipDecayTarget, dacBitsTarget };
+    enum PlaceTarget { levelTarget, panTarget, sweepTarget, sweepTimeTarget, attackTarget, holdTarget, decayTarget, releaseTarget };     // on any engine
     bool moves (Engine e, int target) const
     {
         if (engine == e) for (auto& o : shape.aliasLfos) if (o.on && o.module == ShapeParams::AliasLfo::source && o.sourceTarget[(size_t) e] == target) return true;
         return false;
     }
+    void movePlace (int target, float change)
+    {
+        switch (target)
+        {
+            case levelTarget:     knob::add (shape.level, change, -48.0f, 12.0f); break;
+            case panTarget:       knob::add (pan, change, -1.0f, 1.0f); break;
+            case sweepTarget:     knob::add (shape.pitchEnv, change, -48.0f, 48.0f); break;
+            case sweepTimeTarget: knob::octaves (shape.pitchEnvMs, 10.0f * change, 2.0f, 2000.0f); break;
+            case attackTarget:    knob::add (attackMs, change, 0.0f, 1000.0f); break;
+            case holdTarget:      knob::add (holdMs, change, 0.0f, 1000.0f); break;
+            case decayTarget:     knob::octaves (decayMs, 10.0f * change, 5.0f, maxDecayMs); break;
+            case releaseTarget:   knob::octaves (releaseMs, 10.0f * change, 5.0f, maxDecayMs); break;
+            default: break;
+        }
+    }
     // 'change' is a share of the knob's range, upwards on the panel; 1 is ten octaves for times and frequencies.
     void move (int target, float change)
     {
-        const auto add = [change] (float& x, float lo, float hi) { x = std::clamp (x + change * (hi - lo), lo, hi); };
-        const auto scale = [change] (float& x, float lo, float hi) { x = std::clamp (x * std::exp2 (10.0f * change), lo, hi); };
-        const auto step = [] (int& x, float by, int lo, int hi) { x = (int) std::round (std::clamp ((float) x + by * (float) (hi - lo), (float) lo, (float) hi)); };
+        const auto add = [change] (float& x, float lo, float hi) { knob::add (x, change, lo, hi); };
+        const auto scale = [change] (float& x, float lo, float hi) { knob::octaves (x, 10.0f * change, lo, hi); };
+        const auto step = [] (int& x, float by, int lo, int hi) { knob::step (x, by, lo, hi); };
         if (engine == analog)
             switch (target)
             {
@@ -80,7 +95,7 @@ struct PadParams
             switch (target >= modMult ? target - modMult : target)              // the chip's rates and attenuations run the other way
             {
                 case opMult:    step (o.mult, change, 0, 15); break;
-                case opAttack:  { const int slowest = std::min (o.attack, 1); step (o.attack, -change, 0, 15); o.attack = std::max (o.attack, slowest); break; }     // 0 would be silent
+                case opAttack:  knob::attack (o.attack, change, 15); break;
                 case opDecay:   step (o.decay, -change, 0, 15); break;
                 case opSustain: step (o.sustainLevel, -change, 0, 15); break;
                 case opRelease: step (o.release, -change, 1, 15); break;
@@ -88,38 +103,6 @@ struct PadParams
             }
         }
     }
-};
-
-// Where the envelopes and LFOs have taken things, for the display. Any thread may ask.
-class LiveShape
-{
-public:
-    bool awake() const { return running.load (std::memory_order_relaxed); }
-    float control (int target) const { return load (controls, (size_t) target); }              // as AliasLfo::Target, and 0 for the filter's cutoff
-    VoiceShaper<1>::MixEnvelope mixEnvelope() const { return { (int) load (mix, 0), load (mix, 1), load (mix, 2) }; }
-    VoiceShaper<1>::LfoState lfo1() const { return { load (first, 0), load (first, 1), load (first, 2) }; }
-    AliasModulation::Position lfo (size_t i) const { const auto& x = lfos[i]; return { load (x, 0), load (x, 1), load (x, 2), load (x, 3), load (x, 4) }; }
-
-    void sleep() { running.store (false, std::memory_order_relaxed); }
-    void showLfos (const AliasModulation& m) { for (size_t i = 0; i < lfos.size(); ++i) { const auto o = m.position (i); store (lfos[i], { o.ms, o.cycles, o.phase, o.held, o.amount }); } }
-    template <int N> void show (const VoiceShaper<N>& shaper, const AliasModulation& m, const ShapeParams& s)
-    {
-        showLfos (m);
-        const auto e = shaper.mixEnvelope (0);
-        const auto o = shaper.lfo (0);
-        store (mix, { (float) e.stage, e.ms, e.level });
-        store (first, { o.ms, o.phase, o.held });
-        store (controls, { shaper.cutoff (0), shaper.mix (0), s.chipClock, s.leak, s.crushJitter, s.crushRate, std::max (1.0f, (float) s.crushBits - s.bitsLost) });
-        running.store (true, std::memory_order_relaxed);
-    }
-
-private:
-    template <size_t M> static void store (std::array<std::atomic<float>, M>& to, std::initializer_list<float> from) { size_t i = 0; for (float x : from) to[i++].store (x, std::memory_order_relaxed); }
-    template <size_t M> static float load (const std::array<std::atomic<float>, M>& from, size_t i) { return from[i].load (std::memory_order_relaxed); }
-    std::array<std::array<std::atomic<float>, 5>, ShapeParams::moreLfos> lfos {};
-    std::array<std::atomic<float>, 3> mix {}, first {};
-    std::array<std::atomic<float>, 7> controls {};
-    std::atomic<bool> running { false };
 };
 
 class DrumPad
@@ -184,14 +167,14 @@ public:
         fade = 1.0f;
         fadeStep = 0.0f;
         stage = attack;
-        if (p.attackMs < 0.1f) amp = 1.0f;
-        holdLeft = p.holdMs * 0.001f * rate;
 
         shaper.noteOn (0, 69.0f + 12.0f * std::log2 (p.tune / 440.0f) + key.semitones, v, p.shape);
         // A level that an LFO moves is applied afterwards, so that it can rise from nothing.
         toneFollows = p.moves (PadParams::analog, PadParams::toneTarget);
         noiseFollows = p.moves (PadParams::analog, PadParams::noiseTarget);
         control (p);
+        if (moved.attackMs < 0.1f) amp = 1.0f;
+        holdLeft = moved.holdMs * 0.001f * rate;
         toneGain = toneTo;
         noiseGain = noiseTo;
         hitNoise = noiseFollows ? 1.0f : p.noiseLevel;
@@ -260,7 +243,12 @@ private:
     {
         moved = knobs;
         moved.shape = modulation.apply (knobs.shape, 1000.0f * VoiceShaper<1>::controlBlock / rate);
-        for (auto& x : modulation.ops) if (x.op >= 0) moved.move (knobs.shape.aliasLfos[(size_t) x.target].sourceTarget[(size_t) knobs.engine], x.change);
+        for (auto& x : modulation.ops)
+        {
+            if (x.op < 0) continue;
+            const auto& o = knobs.shape.aliasLfos[(size_t) x.target];
+            if (o.module == ShapeParams::AliasLfo::place) moved.movePlace (o.placeTarget, x.change); else moved.move (o.sourceTarget[(size_t) knobs.engine], x.change);
+        }
         if (key.noise != 0.0f)
         {
             const float ratio = std::exp2 (key.noise);
@@ -268,7 +256,7 @@ private:
             moved.noiseClock *= ratio;
         }
         if (key.filter != 0.0f) moved.shape.cutoff *= std::exp2 (key.filter);
-        if (letGo && stage != release && knobs.releaseMs < PadParams::maxDecayMs) stage = release;
+        if (letGo && stage != release && moved.releaseMs < PadParams::maxDecayMs) stage = release;
         const auto& p = moved;
         shaper.control (p.shape);
         live.show (shaper, modulation, p.shape);

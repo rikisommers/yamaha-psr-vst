@@ -35,6 +35,7 @@ public:
     OpqChip() : ymfm::ym3806 (static_cast<ymfm::ymfm_interface&> (*this)) { clear(); }
     void clear();
     void set (int reg, int value);
+    void setRatio (int op, uint32_t ratio) { if (m_fm.regs().op_ratio ((uint32_t) op) != ratio) { m_fm.regs().set_op_ratio ((uint32_t) op, ratio); m_fm.invalidate_caches(); } }
     void key (int channel, bool on) { write (0x05, (uint8_t) ((on ? 0x78 : 0) | channel)); }
     void clock() { m_fm.clock (fm_engine::ALL_CHANNELS); }
     float channel (int index);
@@ -102,6 +103,7 @@ struct OpqOperator
     int mult = 1, detune = 0, level = 0;                        // detune -31..31, level: attenuation 0-127
     int attack = 31, decay = 8, sustainRate = 0, sustainLevel = 2, release = 7, keyScaleRate = 0, wave = 0;
     bool tremolo = false;
+    int pitch = 0;                                              // semitones: an extra, the chip only tunes operators in pairs
 };
 
 struct OpqPatch

@@ -457,7 +457,7 @@ std::unique_ptr<Instrument> makeYm3806()
         add ("Ksr", "Key Scale Rate", "Key Rate", 0, 3, &OpqOperator::keyScaleRate, "Faster envelopes on higher notes");
         i->choice (id + "Wave", name + "Wave", "Wave", { "Sine", "Half" }, [n] (P& p) -> auto& { return p.patch.ops[(size_t) n].wave; });
         i->toggle (id + "Trem", name + "Tremolo", "Tremolo", [n] (P& p) -> auto& { return p.patch.ops[(size_t) n].tremolo; }, "Respond to the chip LFO's Amp depth");
-        i->columns.push_back ({ "OPERATOR " + juce::String (n + 1), { id + "Mult", id + "Detune", id + "Wave", id + "Level" },
+        i->columns.push_back ({ "OPERATOR " + juce::String (n + 1), { id + "Mult", id + "Pitch", id + "Detune", id + "Wave", id + "Level" },
                                 { { { "ENVELOPE", fmColour, { id + "Attack", id + "Decay", id + "Sustain", id + "Fade", id + "Release" }, -1, [id] (const ValueOf& v)
                                 {
                                     const auto get = [&] (const char* suffix) { return juce::roundToInt (v (id + suffix)); };
@@ -478,6 +478,13 @@ std::unique_ptr<Instrument> makeYm3806()
     i->addShaping (OpqCore::numVoices, "YM3806");
     i->addMixEnvelope();
     i->addAliasLfos();
+    for (int n = 0; n < 4; ++n)                                 // newer than the rest, so last in the host's list
+    {
+        i->integer ("op" + juce::String (n + 1) + "Pitch", "Op " + juce::String (n + 1) + " Pitch", "Pitch", -24, 24, [n] (P& p) -> auto& { return p.patch.ops[(size_t) n].pitch; },
+                    "Semitones, on top of Multiple. 7 = a fifth, 12 = an octave. On an operator you hear it adds a note; on a modulator it changes the tone. The real chip can't do this");
+        i->params.back().since = 7;
+    }
+    i->columns.back().main.insert (0, "");                      // keeps the master Level beside the operators'
 
     for (auto& voice : opqPresets) { auto p = i->initial; p.patch = voice.patch; i->patch (voice.name, p); }
     const auto variant = [&] (const char* name, size_t from, auto edit) { auto p = i->initial; p.patch = opqPresets[from].patch; edit (p); i->patch (name, p); };
@@ -485,6 +492,27 @@ std::unique_ptr<Instrument> makeYm3806()
     variant ("Alias: Broken E. Piano", 0, [] (P& p) { p.shape.crushRate = 6500; p.shape.crushBits = 9; p.shape.crushMix = 0.6f; });
     variant ("Alias: Folded Lead", 10, [] (P& p) { p.shape.overflow = S::fold; p.shape.driveDb = 8; p.shape.crushRate = 14000; p.shape.voices = 1; p.shape.glideMs = 80; p.shape.level = -15; });
     variant ("Fifth Stack", 1, [] (P& p) { p.pairOffset = 7; p.shape.filterType = S::lowPass12; p.shape.cutoff = 900; p.shape.filterEnv = 3; p.shape.decayMs = 600; p.shape.sustain = 0.4f; });
+    variant ("Power Fifths", 0, [] (P& p)                       // two 2-operator voices, a fifth apart
+    {
+        OpqOperator mod, car;
+        mod.level = 26; mod.decay = 9; mod.sustainLevel = 3; mod.release = 7;
+        car.level = 4; car.decay = 6; car.sustainLevel = 2; car.release = 7;
+        p.patch.algorithm = 4; p.patch.feedback = 5;
+        p.patch.ops = { mod, car, mod, car };
+        p.patch.ops[2].pitch = p.patch.ops[3].pitch = 7;
+        p.patch.ops[2].detune = 3;
+    });
+    variant ("Minor Stab", 0, [] (P& p)                         // four operators, four notes
+    {
+        p.patch.algorithm = 7; p.patch.feedback = 4;
+        const int notes[4] = { 0, 3, 7, 12 };
+        for (size_t n = 0; n < 4; ++n)
+        {
+            OpqOperator o;
+            o.level = n == 0 ? 12 : 10; o.decay = 13; o.sustainLevel = 5; o.sustainRate = 10; o.release = 7; o.wave = 1; o.pitch = notes[n];
+            p.patch.ops[n] = o;
+        }
+    });
     for (auto& voice : opqMatchedPresets) { auto p = i->initial; p.patch = voice.patch; p.shape.level += voice.trim; i->patch (voice.name, p); }
     variant ("Alias: Crushed Attack", 0, [] (P& p) { p.shape.crushRate = 5000; p.shape.crushBits = 8; p.shape.mixEnv = 1; p.shape.mixDecayMs = 250; });
     variant ("Alias: Rusting Strings", 2, [] (P& p) { p.shape.crushRate = 7000; p.shape.crushMix = 0.8f; p.shape.mixEnv = 1; p.shape.mixAttackMs = 2500; p.shape.mixSustain = 1; p.shape.mixReleaseMs = 600; p.shape.mixSmooth = true; });
@@ -492,7 +520,7 @@ std::unique_ptr<Instrument> makeYm3806()
                 { "Bells",  { "Vibes", "Marimba", "Bell", "Hollow Bell", "Metal Bell", "Cold Metal", "Space Harp" } },
                 { "Bass",   { "Finger Bass", "Deep Bass", "Solid Bass", "Log Bass", "Hollow Bass", "Mono Bass", "Buzz Bass", "Saw Bass", "Dark Metal" } },
                 { "Pads, strings and brass", { "Strings", "Glass Strings", "Swell Pad", "Soft Swell", "Soft Glow", "Steel Pad", "Slow Chorus", "Brass", "Bright Brass", "Horn Synth", "Fifth Stack", "Flute", "Drone Reed" } },
-                { "Leads",  { "Synth Lead", "Square Synth", "Wasp Lead", "Nasal Lead", "Old Radio", "Techno Blip" } },
+                { "Leads",  { "Synth Lead", "Square Synth", "Wasp Lead", "Nasal Lead", "Old Radio", "Techno Blip", "Power Fifths", "Minor Stab" } },
                 { "Aliasing", { "Alias: Underclocked Bell", "Alias: Broken E. Piano", "Alias: Folded Lead", "Alias: Crushed Attack", "Alias: Rusting Strings" } } });
     return i;
 }

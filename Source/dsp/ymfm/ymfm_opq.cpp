@@ -59,6 +59,8 @@ opq_registers::opq_registers() :
 	m_lfo_counter(0),
 	m_lfo_am(0)
 {
+	std::fill_n(&m_op_ratio[0], OPERATORS, 0x10000);
+
 	// create the waveforms
 	for (uint32_t index = 0; index < WAVEFORM_LENGTH; index++)
 		m_waveform[0][index] = abs_sin_attenuation(index) | (bitfield(index, 9) << 15);
@@ -76,6 +78,7 @@ opq_registers::opq_registers() :
 void opq_registers::reset()
 {
 	std::fill_n(&m_regdata[0], REGISTERS, 0);
+	std::fill_n(&m_op_ratio[0], OPERATORS, 0x10000);
 
 	// enable output on both channels by default
 	m_regdata[0x10] = m_regdata[0x11] = m_regdata[0x12] = m_regdata[0x13] = 0xc0;
@@ -325,7 +328,8 @@ uint32_t opq_registers::compute_phase_step(uint32_t choffs, uint32_t opoffs, opd
 	phase_step &= 0x1ffff;
 
 	// apply frequency multiplier (which is cached as an x.1 value)
-	return (phase_step * cache.multiple) >> 1;
+	// PSR extension: then the per-operator scale, which changes nothing at 0x10000
+	return uint32_t((uint64_t((phase_step * cache.multiple) >> 1) * m_op_ratio[opoffs]) >> 16);
 }
 
 

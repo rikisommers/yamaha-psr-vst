@@ -597,6 +597,28 @@ int main (int argc, char** argv)
         tuning<Opll> ("YM2413", opll);
         tuning<Opq> ("YM3806", opq);
         tuning<Dsg> ("YM2163", dsg);
+
+        for (size_t n = 0; n < 4; ++n)                          // each operator alone
+            for (int pitch : { -24, -5, 7, 24 })
+            {
+                auto p = opq;
+                p.shape.spread = 0;
+                p.patch.algorithm = 7;
+                p.patch.feedback = 0;
+                for (auto& o : p.patch.ops) { o.level = 127; o.pitch = 12; }
+                p.patch.ops[n].level = 10;
+                p.patch.ops[n].pitch = pitch;
+                Rig<Opq> rig (p);
+                rig.midi (0x90, 57, 127);
+                rig.run (0.1);
+                const double expected = 220.0 * std::exp2 (pitch / 12.0), cents = 1200.0 * std::log2 (fundamental (rig.run (0.25), 48000, expected) / expected);
+                p.patch.ops[n].pitch = 0;                       // and back again while the note sounds
+                rig.synth->setParams (p);
+                rig.run (0.05);
+                const double back = 1200.0 * std::log2 (fundamental (rig.run (0.25), 48000, 220.0) / 220.0);
+                std::snprintf (text, sizeof text, "YM3806 operator %d, Pitch %+d: %+.1f cents, back at 0: %+.1f", (int) n + 1, pitch, cents, back);
+                check (std::abs (cents) < 3.0 && std::abs (back) < 3.0, text);
+            }
     }
     if (wanted ("aliasing"))
     {

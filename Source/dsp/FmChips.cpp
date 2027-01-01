@@ -308,6 +308,7 @@ void OpqCore::writeVoice (int v)
         const int reg = i * 8 + v;
         chip.set (0x40 + reg, 0x20 + op.detune);
         chip.set (0x40 + reg, 0x80 | op.mult);
+        chip.setRatio (reg, op.pitch == 0 ? 0x10000u : (uint32_t) std::lround (65536.0 * std::exp2 (op.pitch / 12.0)));
         chip.set (0x60 + reg, std::min (127, op.level + softer));
         chip.set (0x80 + reg, (op.keyScaleRate << 6) | op.attack);
         chip.set (0xa0 + reg, (op.tremolo ? 0x80 : 0) | (op.wave << 6) | op.decay);

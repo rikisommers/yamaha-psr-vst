@@ -21,6 +21,14 @@ Multiples, with the carrier at 1:
 - **3 and up**: gaps between harmonics. Plucks, tines.
 - Carrier at **2**, modulator at an odd number such as **7**: harmonics that miss the played note. Bells.
 
+## Fifths and chords
+
+Each operator in PSR YM3806 has a **Pitch** in semitones, on top of Multiple: **7** is a fifth, **12** an octave. The real chip only tunes operators in pairs (**Pair Offset**), so this is an extra.
+
+- **A fifth with full tone on both notes**: Algorithm 4, and Pitch **7** on operators 3 *and* 4. Operator 3 shapes 4, so moving both keeps the tone. See *Power Fifths*.
+- **A chord from one key**: Algorithm 7, where all four operators are heard. Pitches 0, 3, 7, 12 are minor; 0, 4, 7, 12 are major. See *Minor Stab*.
+- **Pitch on a modulator only** adds no note. It changes the tone: 7 is rough and metallic, 12 is the same as doubling Multiple.
+
 ## Eight starting points
 
 1. In PSR YM3806 click **Init**. That gives Algorithm 4: operator 1 bends 2, and 3 bends 4.

@@ -161,6 +161,22 @@ void PsrProcessor::loadPatch (const Patch& patch)
     removed = -1;
 }
 
+int PsrProcessor::addLfo()
+{
+    for (int n = 0; n < Instrument::moreLfos; ++n)
+    {
+        const auto id = Instrument::lfoId (n), on = id + "On";
+        if (instrument->indexOf (on) < 0 || hasLfo (n)) continue;
+        for (size_t i = 0; i < values.size(); ++i) if (const auto& d = instrument->params[i]; d.id.startsWith (id) && d.id != on) setValue (i, d.initial);
+        setValue ((size_t) instrument->indexOf (on), 1.0f);
+        openLfos |= 1 << n;
+        return n;
+    }
+    return -1;
+}
+
+void PsrProcessor::removeLfo (int n) { if (const int i = instrument->indexOf (Instrument::lfoId (n) + "On"); i >= 0) setValue ((size_t) i, 0.0f); }
+
 juce::File PsrProcessor::patchFolder() const
 {
    #if JUCE_MAC

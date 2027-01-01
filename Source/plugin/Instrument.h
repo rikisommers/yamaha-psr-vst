@@ -4,6 +4,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <optional>
 #include "../dsp/EnvelopeCurve.h"
+#include "../dsp/VoiceShaper.h"
 
 struct ParamDef
 {
@@ -35,7 +36,8 @@ using ValueOf = std::function<float (const juce::String& id)>;
 using EnvelopeGraph = std::function<EnvelopeView (const ValueOf&)>;
 
 struct PanelSpec { juce::String title; juce::Colour colour; juce::StringArray ids; int engine = -1; EnvelopeGraph graph {};      // engine: only shown while the pad uses it
-                   std::function<bool (const juce::String& id, const ValueOf&)> shows {}; };                   // for controls that depend on another one
+                   std::function<bool (const juce::String& id, const ValueOf&)> shows {};
+                   int lfo = -1; };                            // 0 for LFO 2 and so on: one that can be added, removed and folded away                   // for controls that depend on another one
 using RowSpec = std::vector<PanelSpec>;
 
 // One column per drum, pad, operator or section: its main controls in a stack, any trigger pads,
@@ -81,6 +83,10 @@ public:
     static constexpr const char* inKit = "on";           // the pad parameter that says whether it is part of the kit
     static int noteFor (const juce::String& soundName, const juce::String& category, const juce::Array<int>& taken);     // where General MIDI has it, if free
     static juce::String padPrefix (int pad) { return "p" + juce::String (pad + 1) + "_"; }
+
+    // The LFOs that can be added. The parameter lfoId (n) + "On" says whether one has been.
+    static constexpr int moreLfos = (int) psr::ShapeParams::moreLfos;
+    static juce::String lfoId (int n) { return "lfo" + juce::String (n + 2); }
 
     int indexOf (const juce::String& id) const;
 };

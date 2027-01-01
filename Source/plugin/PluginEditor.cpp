@@ -190,6 +190,7 @@ private:
         for (float decade = 0.01f; span < view.curve.end() * 0.999f; decade *= 10.0f)
             for (float step : { 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 5.0f, 7.0f, 10.0f }) if ((span = decade * step) >= view.curve.end() * 0.999f) break;
         setTooltip ((colour == juce::Colour (0xffb38ad6) ? "Where the LFO takes its target: the bottom is the least it can be, the top the most. The dot is where it is now" : view.dot || title_.containsIgnoreCase ("mix") ? "The envelope over time. The dot follows the newest note" : "The envelope over time") + juce::String (view.curve.keyUp >= 0.0f ? "; the dashed line is where the key is let go" : "")
+                    + (view.note.contains ("cut off") ? ".\nFlat where the knob runs out of range: turn on One Way, move the knob towards the middle or turn Amount down" : "")
                     + (view.amount == 0.0f ? ".\nDimmed because it has no effect: " + view.why : view.amount < 0.0f ? ".\nUpside down because Env Amt is negative" : ""));
         repaint();
     }
@@ -322,6 +323,13 @@ public:
             weight += c->weight;
             if (p.instrument->canMove (id)) c->follow ([this, &p, id] { return p.instrument->live (id, value); });
         }
+        if (spec.lfo >= 0)
+        {
+            remove.setTitle ("Remove " + spec.title);
+            remove.setTooltip ("Remove " + spec.title);
+            remove.onClick = [&p, n = spec.lfo] { p.removeLfo (n); };       // the editor notices, and takes this panel away
+            addAndMakeVisible (remove);
+        }
         if (shows)                                              // room for the longest set of controls
         {
             weight = 0.0f;
@@ -351,6 +359,7 @@ public:
 
     void resized() override
     {
+        remove.setBounds (66, 4, 22, 15);
         const auto area = getLocalBounds().reduced (6, 4).withTrimmedTop (14).toFloat();
         float x = area.getX();
         for (auto* c : controls)
@@ -382,6 +391,37 @@ private:
     static constexpr float graphWeight = 2.2f;
     juce::OwnedArray<Control> controls;
     std::unique_ptr<Graph> graph;
+    juce::TextButton remove { "x" };
+};
+
+// Above the LFOs that can be added: a button to fold each one's controls away, and one for another.
+class LfoBar : public juce::Component
+{
+public:
+    static constexpr int height = 28;
+    explicit LfoBar (PsrProcessor& p)
+    {
+        for (int n = 0; n < Instrument::moreLfos; ++n)
+        {
+            if (! p.hasLfo (n)) continue;
+            const auto name = "LFO " + juce::String (n + 2);
+            auto* b = buttons.add (new juce::TextButton (name));
+            b->setTooltip ("Show or hide " + name + ". It keeps working while hidden");
+            b->setTitle ("Show " + name);
+            b->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffb38ad6));
+            b->setToggleState ((p.openLfos >> n) & 1, juce::dontSendNotification);
+            b->onClick = [&p, n] { p.openLfos ^= 1 << n; };
+        }
+        auto* more = buttons.add (new juce::TextButton ("+ Add LFO"));
+        more->setTitle ("Add LFO");
+        more->setTooltip ("Add another LFO. There is room for 8 in all, and any of them can move another one's Rate or Amount");
+        more->setEnabled (buttons.size() <= Instrument::moreLfos);
+        more->onClick = [&p] { p.addLfo(); };
+        for (auto* b : buttons) addAndMakeVisible (b);
+    }
+    void resized() override { for (int i = 0; i < buttons.size(); ++i) buttons[i]->setBounds (2 + i * 72, 2, i == buttons.size() - 1 ? 90 : 68, height - 4); }
+private:
+    juce::OwnedArray<juce::TextButton> buttons;
 };
 
 // One pad of the designer: number and note, with the name of the sound it holds.
@@ -780,8 +820,9 @@ void PanelLook::drawButtonBackground (juce::Graphics& g, juce::Button& b, const 
 void PanelLook::drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool)
 {
     g.setColour ((b.getToggleState() ? caseColour : b.findColour (juce::TextButton::textColourOffId)).withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.4f));
-    g.setFont (font (13.0f, b.getToggleState()));
-    g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (3, 0), juce::Justification::centred, 1, 0.8f);
+    const bool narrow = b.getWidth() < 56 && b.getButtonText().containsChar (' ');          // one word above the other
+    g.setFont (font (narrow ? 11.0f : 13.0f, b.getToggleState()));
+    g.drawFittedText (narrow ? b.getButtonText().replaceCharacter (' ', '\n') : b.getButtonText(), b.getLocalBounds().reduced (3, 0), juce::Justification::centred, narrow ? 2 : 1, 0.8f);
 }
 
 juce::Font PanelLook::getComboBoxFont (juce::ComboBox&) { return font (13.0f); }
@@ -950,6 +991,7 @@ void PsrEditor::timerCallback()
     if (kit && psr.editing && ! psr.editingAll && juce::roundToInt (psr.padValue (psr.selected, "engine")) != shownEngine) rebuildAdvanced();
     for (int i = 0; i < columns.size(); ++i)
         static_cast<Column*> (columns[i])->refresh ((i == psr.selected && kit) || (i == psr.editedColumn() && psr.editing), i == psr.editedColumn() && psr.editing);
+    if (psr.editing && lfosNow() != shownLfos) rebuildAdvanced();
     if (! kit) return;
     if (shownPads == 0) { soundTitle.setText ("Empty kit", juce::dontSendNotification); sound.setButtonText ({}); return; }
     soundTitle.setText ("Pad " + juce::String (psr.selected + 1) + " sound", juce::dontSendNotification);
@@ -973,17 +1015,38 @@ void PsrEditor::toggleEdit (int column)
     timerCallback();
 }
 
+int PsrEditor::lfosNow() const
+{
+    int bits = psr.openLfos << Instrument::moreLfos;
+    for (int n = 0; n < Instrument::moreLfos; ++n) if (psr.hasLfo (n)) bits |= 1 << n;
+    return bits;
+}
+
 // Shows the selected column's advanced rows, or none, and lays out what sits below them.
 void PsrEditor::rebuildAdvanced()
 {
     const auto& instrument = *psr.instrument;
     panels.clear();
+    shownLfos = lfosNow();
+    bool lfoBar = false;
     int y = columnsTop + columnsHeight + (instrument.pads > 0 ? soundBarHeight : 0);
     if (psr.editing)
     {
         shownEngine = instrument.pads > 0 ? juce::roundToInt (psr.padValue (psr.selected, "engine")) : -1;
         for (auto& row : instrument.columns[(size_t) psr.editedColumn()].advanced)
         {
+            if (const int n = row.front().lfo; n >= 0)
+            {
+                if (! lfoBar)
+                {
+                    lfoBar = true;
+                    auto* bar = panels.add (new LfoBar (psr));
+                    content.addAndMakeVisible (bar);
+                    bar->setBounds (8, y, contentWidth - 16, LfoBar::height);
+                    y += LfoBar::height;
+                }
+                if (! psr.hasLfo (n) || ((psr.openLfos >> n) & 1) == 0) continue;
+            }
             std::vector<Panel*> strip;
             float total = 0.0f;
             for (auto& spec : row)

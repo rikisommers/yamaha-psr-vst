@@ -204,7 +204,7 @@ static void test (InstrumentId id, const juce::File& output)
         juce::StringArray seen;
         bool all = true;
         const auto count = [&] (const char* param) { const int i = instrument.indexOf (param); return i < 0 ? 1 : instrument.params[(size_t) i].choices.size(); };
-        for (int m = 1; m < count ("lfo2Module"); ++m)
+        for (int m = 1; m < count ("lfo2Module") - 1; ++m)             // the last is LFO, below
             for (int op = 0; op < (m == 3 ? count ("lfo2Op") : 1); ++op)
                 for (int t = 0; t < (m == 1 ? count ("lfo2FilterTarget") : m == 3 ? count ("lfo2OpTarget") : 1); ++t)
                 {
@@ -232,6 +232,43 @@ static void test (InstrumentId id, const juce::File& output)
                     seen.add (note);
                 }
         check (all, "LFO 2 outside the aliasing section: " + seen.joinIntoString ("; "));
+
+        // LFOs that are added, aimed at other LFOs and removed, as the panel does it
+        seen.clear();
+        all = true;
+        for (int which = 0; which < 3; ++which)                 // on LFO 1, 2 and 8
+            for (int target = 0; target < 2; ++target)
+                for (bool oneWay : { false, true })
+                {
+                    PsrProcessor fresh (id);
+                    fresh.prepareToPlay (48000, 512);
+                    const auto read = [&] (const juce::String& param) { return fresh.state.getRawParameterValue (param)->load(); };
+                    const auto put = [&] (const juce::String& param, float v) { auto* x = fresh.state.getParameter (param); x->setValueNotifyingHost (x->convertTo0to1 (v)); };
+                    const int added = fresh.addLfo();
+                    while (which == 2 && fresh.addLfo() >= 0) {}
+                    const juce::String to = which == 0 ? "lfo" : which == 1 ? "lfo2" : "lfo8";
+                    put ("lfoPitch", 1);
+                    if (which > 0) { put (to + "Module", 2); put (to + "Amount", 0.3f); }
+                    put ("lfo4Module", (float) count ("lfo4Module") - 1); put ("lfo4Lfo", which == 2 ? 7.0f : (float) which); put ("lfo4LfoTarget", (float) target); put ("lfo4OneWay", oneWay); put ("lfo4Rate", 4); put ("lfo4Amount", 0.3f);
+                    const juce::String watch = target == 0 ? to + "Rate" : which == 0 ? juce::String ("lfoPitch") : to + "Amount";
+                    float low = 1e9f, high = -1e9f;
+                    juce::String note, why;
+                    juce::AudioBuffer<float> block (2, 512);
+                    for (int i = 0; i < 50; ++i)
+                    {
+                        auto midi = i == 0 ? notes (true) : juce::MidiBuffer();
+                        fresh.processBlock (block, midi);
+                        if (const auto at = fresh.instrument->live (watch, read)) { low = juce::jmin (low, *at); high = juce::jmax (high, *at); }
+                        for (auto& row : fresh.instrument->columns.back().advanced) for (auto& panel : row) if (panel.lfo == 2) { const auto view = panel.graph (read); note = view.note; why = view.why; }
+                    }
+                    const float knob = read (watch);
+                    all = all && added == 2 && why.isEmpty() && high > knob * 1.1f && (oneWay ? low >= knob * 0.999f : low < knob * 0.95f);
+                    fresh.removeLfo (2);
+                    fresh.processBlock (block, *std::make_unique<juce::MidiBuffer>());
+                    all = all && ! fresh.hasLfo (2) && ! fresh.instrument->live (watch, read) && fresh.addLfo() == 2 && read ("lfo4Amount") == instrument.params[(size_t) instrument.indexOf ("lfo4Amount")].initial && read ("lfo4Target") == 0.0f;
+                    seen.add (watch + " " + note + " (" + juce::String (low, 2) + " to " + juce::String (high, 2) + ")" + why);
+                }
+        check (all, "LFO 4 added, moving other LFOs, and removed: " + seen.joinIntoString ("; "));
     }
 
     bool complete = true;
@@ -242,7 +279,7 @@ static void test (InstrumentId id, const juce::File& output)
         for (auto& row : column.advanced) for (auto& panel : row) shown.addArray (panel.ids);
     }
     int switches = 0;                                           // "in the kit" is set by Add and Remove instead
-    for (auto& d : instrument.params) if (instrument.pads > 0 && d.id.endsWith ("_on")) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
+    for (auto& d : instrument.params) if ((instrument.pads > 0 && d.id.endsWith ("_on")) || (d.id.startsWith ("lfo") && d.id.endsWith ("On"))) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
     check (complete && shown.size() + switches == (int) instrument.params.size(), "every parameter is on the panel once");
 
     {
@@ -607,7 +644,7 @@ static void test (InstrumentId id, const juce::File& output)
         const bool grew = knobs().size() > closedKnobs && editor->getHeight() * width > closedHeight * editor->getWidth() && edit->getToggleState();
         for (auto& row : column.advanced) for (auto& panel : row)           // each envelope on show has its graph
         {
-            if (! panel.graph || (panel.engine >= 0 && panel.engine != juce::roundToInt (p.padValue ((int) i, "engine")))) continue;
+            if (! panel.graph || (panel.lfo >= 0 && ! p.hasLfo (panel.lfo)) || (panel.engine >= 0 && panel.engine != juce::roundToInt (p.padValue ((int) i, "engine")))) continue;
             const std::function<juce::Component* (juce::Component&)> graph = [&] (juce::Component& c) -> juce::Component*
             {
                 if (c.getTitle() == panel.title + " graph") return &c;
@@ -638,6 +675,24 @@ static void test (InstrumentId id, const juce::File& output)
                 run (notes (true), 2);
                 juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
                 snapshot ("-modules");
+                const int was = p.openLfos;                      // four, two of them on other LFOs and one unfolded by hand
+                auto* more = find (*editor, "Add LFO");
+                check (more != nullptr, "there is a button for another LFO");
+                const std::pair<const char*, float> chain[] = { { "lfo2Amount", 1 }, { "lfo2OneWay", 1 }, { "lfo2Sync", 1 }, { "lfo4Module", 4 }, { "lfo4Lfo", 1 }, { "lfo4LfoTarget", 0 }, { "lfo4Amount", 0.3f }, { "lfo4Rate", 0.3f }, { "lfo5Module", 4 }, { "lfo5LfoTarget", 1 }, { "lfo5Amount", 0.3f }, { "lfo5OneWay", 1 } };
+                const auto wait = [] { juce::MessageManager::getInstance()->runDispatchLoopUntil (300); };
+                const int height = editor->getHeight();
+                if (more != nullptr) { more->onClick(); wait(); if (auto* again = find (*editor, "Add LFO")) again->onClick(); wait(); }
+                const bool grew = editor->getHeight() > height || editor->getWidth() < width;
+                for (auto& [param, v] : chain) set (param, v);
+                run (notes (true), 30);
+                wait();
+                snapshot ("-more-lfos");
+                const auto press = [&] (const char* what) { if (auto* b = find (*editor, what)) { b->onClick(); wait(); return true; } return false; };
+                const bool folds = press ("Show LFO 4") && find (*editor, "Remove LFO 4") == nullptr && p.hasLfo (2);
+                const bool removes = press ("Remove LFO 5") && ! p.hasLfo (3) && find (*editor, "Show LFO 5") == nullptr && press ("Show LFO 4") && press ("Remove LFO 4") && ! p.hasLfo (2);
+                check (grew && folds && removes, "LFOs can be added, folded away and removed");
+                p.openLfos = was;
+                for (auto& [param, v] : chain) set (param, instrument.params[(size_t) instrument.indexOf (param)].initial);
                 for (auto& [param, v] : other) set (param, instrument.params[(size_t) instrument.indexOf (param)].initial);
             }
             if (instrument.indexOf ("algorithm") >= 0)          // every algorithm's diagram, in one picture

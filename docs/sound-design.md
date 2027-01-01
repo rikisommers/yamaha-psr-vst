@@ -136,6 +136,8 @@ In MASTER, open **Edit**:
 - **Vibrato that fades in**: LFO 2 with Module Pitch, Shape Sine, Rate 5.5 Hz, Amount 20 %, Delay 300 ms, Attack 500 ms.
 - **Random harmonics** (PSR YM3806): LFO 2 with Module Operator, a modulator, Target Multiple, Shape Random S&H, Rate 8 Hz.
 - **Every note a different length** (PSR YM3806): LFO 2 with Module Operator, a carrier, Target Decay, Shape Random S&H, Rate 8 Hz, Amount 40 %.
+- **Harmonic staircase** (PSR YM3806): a modulator's Multiple at 1, then LFO 2 with Module Operator, that modulator, Target Multiple, Shape Triangle, Rate 0.5 Hz, Amount 50 %, **One Way** on. It climbs step by step and comes back down. The knob is the floor.
+- **Staircase that speeds up and slows down**: as above, then **+ Add LFO** and set LFO 4 to Module LFO, LFO 2, Target Rate, Rate 0.1 Hz, Amount 30 %.
 - **Moving tone**: LFO 3 with Module Operator, a modulator, Target Level, Rate 0.3 Hz, Amount 20 %.
 - **Breathing aliasing**: Chip Clock 25 %, Mix 100 %, then LFO 2 with Target Mix, Rate 0.3 Hz, Amount 100 %. The clean sound turns into the aliased one and back.
 - **By hand**: leave Env Amt at 0 and automate **Crush Mix** in your DAW. Turn **Smooth** on if you don't want to hear the steps.

@@ -62,6 +62,12 @@ public:
     int removedPad() const { return removed; }      // the last one removed, while it can still be put back; or -1
     int restorePad();
 
+    // LFOs that come and go. One that has been removed keeps its number for the next.
+    bool hasLfo (int n) const { auto* v = state.getRawParameterValue (Instrument::lfoId (n) + "On"); return v != nullptr && v->load() > 0.5f; }
+    int addLfo();                                   // returns which, or -1 when all are taken
+    void removeLfo (int n);
+    int openLfos = 3;                               // editor: one bit for each whose controls are unfolded
+
     // Editor view, kept while the window is closed
     int selected = 0;                               // column; for kits, also the pad the sound browser works on
     bool editing = false;                           // that column's advanced controls are open

@@ -80,11 +80,14 @@ public:
 
             float change = 0.0f;
             bool moving = false;
-            for (size_t n = 0; n < 2; ++n)
+            for (size_t n = 0; n < S::moreLfos; ++n)
             {
-                const auto o = readLfo (n, v);
-                if (o.module == S::AliasLfo::aliasing || o.amount == 0.0f || knobFor (o) != id) continue;
+                auto o = readLfo (n, v);
+                const bool depth = movesDepths (o) && (id == "lfoPitch" || id == "lfoFilter" || id == "lfoAmp");
+                if (! o.on || o.module == S::AliasLfo::aliasing || (! depth && knobFor (o) != id)) continue;
                 const auto now = engine.liveLfo (n);
+                if (const bool driven = amountMoves (n, v); driven) o.amount = now.amount;
+                else if (o.amount == 0.0f) continue;
                 change += psr::AliasModulation::change (o, now.phase, now.held) * o.fade (now.ms);
                 moving = true;
             }
@@ -96,16 +99,32 @@ public:
     {
         if (indexOf ("lfo2Module") < 0) return false;
         for (auto& op : lfoOps) for (auto* t : opSuffixes) if (id == op + t) return true;
-        return juce::StringArray { "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits", "cutoff", "resonance" }.contains (id);
+        return juce::StringArray { "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits", "cutoff", "resonance", "lfoRate", "lfoPitch", "lfoFilter", "lfoAmp" }.contains (id)
+            || (id.startsWith ("lfo") && id.length() > 4 && (id.substring (4) == "Rate" || id.substring (4) == "Amount"));
     }
 
-    // LFO 2 or 3 as the panel has it.
-    static S::AliasLfo readLfo (size_t n, const ValueOf& v)
+    // The Module menu leaves out Operator on a chip that has none.
+    int moduleFrom (float v) const { const int m = juce::roundToInt (v); return lfoOps.isEmpty() && m == S::AliasLfo::oper ? (int) S::AliasLfo::otherLfo : m; }
+    // Does another LFO move this one's Amount?
+    bool amountMoves (size_t n, const ValueOf& v, int depth = 0) const
     {
-        const auto id = "lfo" + juce::String ((int) n + 2);
+        for (size_t m = 0; m < S::moreLfos; ++m)
+        {
+            const auto id = lfoId ((int) m);
+            if (v (id + "On") > 0.5f && moduleFrom (v (id + "Module")) == S::AliasLfo::otherLfo && juce::roundToInt (v (id + "Lfo")) == (int) n + 1 && v (id + "LfoTarget") > 0.5f
+                && (v (id + "Amount") != 0.0f || (depth < 3 && amountMoves (m, v, depth + 1)))) return true;
+        }
+        return false;
+    }
+    // LFO 2 and up as the panel has them.
+    S::AliasLfo readLfo (size_t n, const ValueOf& v) const
+    {
+        const auto id = lfoId ((int) n);
         const auto get = [&] (const char* suffix) { return juce::roundToInt (v (id + suffix)); };
         S::AliasLfo o;
-        o.module = get ("Module"); o.target = get ("Target"); o.filterTarget = get ("FilterTarget"); o.shape = get ("Shape");
+        if (o.on = v (id + "On") > 0.5f; ! o.on) return o;
+        o.oneWay = v (id + "OneWay") > 0.5f; o.lfo = get ("Lfo"); o.lfoTarget = get ("LfoTarget");
+        o.module = moduleFrom (v (id + "Module")); o.target = get ("Target"); o.filterTarget = get ("FilterTarget"); o.shape = get ("Shape");
         if (o.module == S::AliasLfo::oper) { o.op = get ("Op"); o.opTarget = get ("OpTarget"); }
         o.rate = v (id + "Rate"); o.amount = v (id + "Amount"); o.delayMs = v (id + "Delay"); o.attackMs = v (id + "Attack");
         return o;
@@ -114,14 +133,19 @@ public:
     juce::String knobFor (const S::AliasLfo& o) const
     {
         if (o.module == S::AliasLfo::filter) return o.filterTarget == 0 ? "cutoff" : "resonance";
+        if (o.module == S::AliasLfo::otherLfo) return movesDepths (o) ? juce::String() : (o.lfo == 0 ? juce::String ("lfo") : lfoId (o.lfo - 1)) + (o.lfoTarget == S::AliasLfo::lfoSpeed ? "Rate" : "Amount");
         if (o.module != S::AliasLfo::oper || o.op >= lfoOps.size()) return {};
         const auto id = lfoOps[o.op] + opSuffixes[o.opTarget];
         return indexOf (id) < 0 ? juce::String() : id;
     }
+    // LFO 1 has three knobs for its depth, which move together.
+    static bool movesDepths (const S::AliasLfo& o) { return o.module == S::AliasLfo::otherLfo && o.lfo == 0 && o.lfoTarget == S::AliasLfo::lfoDepth; }
+    static bool isOctaves (const juce::String& id) { return id == "cutoff" || (id.startsWith ("lfo") && id.endsWith ("Rate")); }
     float movedValue (const juce::String& id, float value, float change) const
     {
         const auto& d = params[(size_t) indexOf (id)];
-        if (id == "cutoff") return std::clamp (value * std::exp2 (10.0f * change), d.min, d.max);
+        if (id == "lfoPitch" || id == "lfoFilter" || id == "lfoAmp") return std::clamp (value * std::max (0.0f, 1.0f + change), d.min, d.max);
+        if (isOctaves (id)) return std::clamp (value * std::exp2 (10.0f * change), d.min, d.max);
         if (id.endsWith ("Pitch")) return value + change;
         const bool attack = id.endsWith ("Attack");             // as the cores do it: envelopes go up on the panel, and an attack never as far as silence
         if (d.reversed && ! id.endsWith ("Level")) change = -change;
@@ -208,7 +232,7 @@ public:
     juce::StringArray addLfo (const juce::String& pre, const juce::String& title, F shape, bool hasPitch)
     {
         juce::StringArray ids { "lfoShape", "lfoRate", "lfoDelay" };
-        choice (pre + "lfoShape", title + "LFO Shape", "Shape", { "Triangle", "Sine", "Saw", "Ramp", "Square", "Random S&H" }, SHAPE (lfoShape));
+        choice (pre + "lfoShape", title + "LFO Shape", "Shape", { "Triangle", "Sine", "Ramp Down", "Ramp Up", "Square", "Random S&H" }, SHAPE (lfoShape));
         number (pre + "lfoRate", title + "LFO Rate", "Rate", 0.05f, 60, 4, " Hz", SHAPE (lfoRate));
         number (pre + "lfoDelay", title + "LFO Delay", "Delay", 0, 3000, 400, " ms", SHAPE (lfoDelayMs)).off = ParamDef::atMin;
         if (hasPitch) { number (pre + "lfoPitch", title + "LFO to Pitch", "Pitch", 0, 24, 1, " st", SHAPE (lfoPitch), isDrums ? "" : "The mod wheel adds vibrato on top"); ids.add ("lfoPitch"); }
@@ -296,80 +320,111 @@ public:
         } } });
     }
 
-    // LFO 2 and 3
-    static bool aliasLfoTo (const ValueOf& v, int target)
+    // LFO 2 and up
+    bool aliasLfoTo (const ValueOf& v, int target) const
     {
-        for (const char* id : { "lfo2", "lfo3" }) if (juce::roundToInt (v (id + juce::String ("Target"))) == target && v (id + juce::String ("Module")) < 0.5f && v (id + juce::String ("Amount")) != 0.0f) return true;
+        for (size_t n = 0; n < S::moreLfos; ++n)
+            if (const auto id = lfoId ((int) n); v (id + "On") > 0.5f && juce::roundToInt (v (id + "Target")) == target && v (id + "Module") < 0.5f && (v (id + "Amount") != 0.0f || amountMoves (n, v))) return true;
         return false;
     }
-    static bool aliases (const ValueOf& v)                      // is there anything for Mix to mix in?
+    bool aliases (const ValueOf& v) const                       // is there anything for Mix to mix in?
     {
         return std::abs (v ("chipClock") - 100.0f) > 0.01f || v ("resample") > 0.5f || v ("leak") > 0.0f || v ("crushRate") < 49999.0f || v ("crushBits") < 15.5f || v ("overflow") > 0.5f
             || aliasLfoTo (v, S::AliasLfo::crushRate) || aliasLfoTo (v, S::AliasLfo::crushBits) || aliasLfoTo (v, S::AliasLfo::clock) || aliasLfoTo (v, S::AliasLfo::leak);
     }
-    void addAliasLfos()
-    {
-        const size_t first = params.size();
-        for (size_t n = 0; n < 2; ++n)
-        {
-            const auto number_ = juce::String ((int) n + 2), id = "lfo" + number_, title = "LFO " + number_ + " ";
-            const auto shape = [n] (P& x) -> auto& { return x.shape.aliasLfos[n]; };
-            choice (id + "Target", title + "Target", "Target", { "Off", "Mix", "Chip Clock", "Leak", "Jitter", "Crush Rate", "Bits" }, SHAPE (target), "The aliasing control that this LFO moves");
-            choice (id + "Shape", title + "Shape", "Shape", { "Triangle", "Sine", "Saw", "Ramp", "Square", "Random S&H" }, SHAPE (shape));
-            number (id + "Rate", title + "Rate", "Rate", 0.02f, 60, 2, " Hz", SHAPE (rate));
-            number (id + "Amount", title + "Amount", "Amount", -1, 1, 0, "", SHAPE (amount), "How far the LFO moves its target. Pitch: small amounts are fine steps for vibrato, 50 % is 3 semitones and 100 % is 24. Filter, and everything on an operator but Pitch and Level: up to half the knob's range each way. Level: down from the knob's setting, or up if Amount is below 0. Mix: it swings between none and the knob's amount, never more. Crush Rate and Bits: from the knob's setting towards the most crushed, or below 0 % towards the cleanest. Chip Clock, Leak and Jitter: between the knob's setting and this far above or below it").percent = true;
-            toggle (id + "Sync", title + "Key Sync", "Key Sync", SHAPE (sync), "Restart the LFO on every note, with its Delay and Attack");
-            columns.back().advanced.push_back ({ { "LFO " + number_, lfoColour, { id + "Module", id + "Op", id + "Target", id + "FilterTarget", id + "OpTarget", id + "Shape", id + "Rate", id + "Amount", id + "Delay", id + "Attack", id + "Sync" }, -1, [this, n, id] (const ValueOf& v) { return lfoView (n, id, v); },
-                [id] (const juce::String& control, const ValueOf& v)
-                {
-                    const int module = juce::roundToInt (v (id + "Module"));
-                    return control == id + "Target" ? module == S::AliasLfo::aliasing : control == id + "FilterTarget" ? module == S::AliasLfo::filter
-                         : control == id + "Op" || control == id + "OpTarget" ? module == S::AliasLfo::oper : true;
-                } } });
-        }
-        for (size_t i = first; i < params.size(); ++i) params[i].since = 6;
-    }
-    void addAliasLfoTimes()                                     // newer, so they go after everything else in the host's list
-    {
-        const size_t first = params.size();
-        for (size_t n = 0; n < 2; ++n)
-        {
-            const auto number_ = juce::String ((int) n + 2), id = "lfo" + number_, title = "LFO " + number_ + " ";
-            const auto shape = [n] (P& x) -> auto& { return x.shape.aliasLfos[n]; };
-            const juce::String when = ". Starts on every note with Key Sync on; with it off, only when you play from silence";
-            number (id + "Delay", title + "Delay", "Delay", 0, 5000, 500, " ms", SHAPE (delayMs), "How long the target stays at its knob's setting before the LFO begins" + when).off = ParamDef::atMin;
-            number (id + "Attack", title + "Attack", "Attack", 0, 5000, 500, " ms", SHAPE (attackMs), "How long the LFO takes to fade in, after Delay" + when).off = ParamDef::atMin;
-        }
-        for (size_t i = first; i < params.size(); ++i) params[i].since = 8;
-    }
-    // Newer still. 'ops': the operators' names, and what their controls' ids start with.
+    // They came in stages, and hosts keep the order: first these for LFO 2 and 3, then addAliasLfoTimes, then addLfoModules.
+    void addAliasLfos() { for (int n = 0; n < 2; ++n) { const size_t first = params.size(); lfoBasics (n); since (first, 6); lfoPanel (n); } }
+    void addAliasLfoTimes() { const size_t first = params.size(); for (int n = 0; n < 2; ++n) lfoTimes (n); since (first, 8); }
+    // 'ops': the operators' names, and what their controls' ids start with.
     void addLfoModules (const juce::StringArray& names = {}, const juce::StringArray& ops = {}, bool fourOps = false)
     {
-        const size_t first = params.size();
         lfoOps = ops;
-        for (size_t n = 0; n < 2; ++n)
+        size_t first = params.size();
+        for (int n = 0; n < 2; ++n) lfoModule (n, names, fourOps);
+        since (first, 9);
+        first = params.size();
+        for (int n = 0; n < moreLfos; ++n)
         {
-            const auto number_ = juce::String ((int) n + 2), id = "lfo" + number_, title = "LFO " + number_ + " ";
-            const auto shape = [n] (P& x) -> auto& { return x.shape.aliasLfos[n]; };
-            juce::StringArray modules { "Aliasing", "Filter", "Pitch" }, targets { "Multiple", "Pitch", "Level", "Attack", "Decay", "Sustain", "Release" };
-            if (! ops.isEmpty()) modules.add ("Operator");
-            if (fourOps) targets.addArray ({ "Detune", "Sus Fade" });
-            choice (id + "Module", title + "Module", "Module", modules, SHAPE (module), "Which part of the synth this LFO moves. Pitch: all of it, every operator together");
-            choice (id + "FilterTarget", title + "Filter Target", "Target", { "Cutoff", "Resonance" }, SHAPE (filterTarget), "The filter control that this LFO moves. The filter must be on");
-            if (ops.isEmpty()) continue;
-            choice (id + "Op", title + "Operator", "Operator", names, SHAPE (op), "The operator that this LFO moves");
-            choice (id + "OpTarget", title + "Operator Target", "Target", targets, SHAPE (opTarget), "What the LFO moves on that operator, in the chip's own steps except for Pitch. Notes that are already sounding follow too; Attack shows on the next ones");
+            if (n >= 2) { lfoBasics (n); lfoTimes (n); lfoModule (n, names, fourOps); lfoPanel (n); }
+            lfoLinks (n);
         }
-        for (size_t i = first; i < params.size(); ++i) params[i].since = 9;
+        since (first, 10);
         for (auto& row : columns.back().advanced) for (auto& panel : row)          // leave out what this chip doesn't have
             for (int i = panel.ids.size(); --i >= 0;) if (panel.ids[i].startsWith ("lfo") && indexOf (panel.ids[i]) < 0) panel.ids.remove (i);
+    }
+    void since (size_t first, int version) { for (size_t i = first; i < params.size(); ++i) params[i].since = version; }
+    static auto lfoField (int n) { return [n] (P& x) -> auto& { return x.shape.aliasLfos[(size_t) n]; }; }
+    static juce::String lfoTitle (int n) { return "LFO " + juce::String (n + 2) + " "; }
+    void lfoBasics (int n)
+    {
+        const auto id = lfoId (n), title = lfoTitle (n);
+        const auto shape = lfoField (n);
+        choice (id + "Target", title + "Target", "Target", { "Off", "Mix", "Chip Clock", "Leak", "Jitter", "Crush Rate", "Bits" }, SHAPE (target), "The aliasing control that this LFO moves");
+        choice (id + "Shape", title + "Shape", "Shape", { "Triangle", "Sine", "Ramp Down", "Ramp Up", "Square", "Random S&H" }, SHAPE (shape), "Triangle goes up and back down in straight lines");
+        number (id + "Rate", title + "Rate", "Rate", 0.02f, 60, 2, " Hz", SHAPE (rate));
+        number (id + "Amount", title + "Amount", "Amount", -1, 1, 0, "", SHAPE (amount), "How far the LFO moves its target. Pitch: small amounts are fine steps for vibrato, 50 % is 3 semitones and 100 % is 24. Filter, and everything on an operator but Pitch and Level: up to half the knob's range each way, or with One Way up to all of it to one side. LFO: Rate by up to 5 octaves each way, or 10 to one side; Amount like any other knob, and for LFO 1 its Pitch, Filter and Level in proportion. Level: down from the knob's setting, or up if Amount is below 0. Mix: it swings between none and the knob's amount, never more. Crush Rate and Bits: from the knob's setting towards the most crushed, or below 0 % towards the cleanest. Chip Clock, Leak and Jitter: between the knob's setting and this far above or below it").percent = true;
+        toggle (id + "Sync", title + "Key Sync", "Key Sync", SHAPE (sync), "Restart the LFO on every note, with its Delay and Attack");
+    }
+    void lfoTimes (int n)
+    {
+        const auto id = lfoId (n), title = lfoTitle (n);
+        const auto shape = lfoField (n);
+        const juce::String when = ". Starts on every note with Key Sync on; with it off, only when you play from silence";
+        number (id + "Delay", title + "Delay", "Delay", 0, 5000, 500, " ms", SHAPE (delayMs), "How long the target stays at its knob's setting before the LFO begins" + when).off = ParamDef::atMin;
+        number (id + "Attack", title + "Attack", "Attack", 0, 5000, 500, " ms", SHAPE (attackMs), "How long the LFO takes to fade in, after Delay" + when).off = ParamDef::atMin;
+    }
+    void lfoModule (int n, const juce::StringArray& names, bool fourOps)
+    {
+        const auto id = lfoId (n), title = lfoTitle (n);
+        const auto shape = lfoField (n);
+        const bool hasOps = ! lfoOps.isEmpty();
+        juce::StringArray modules { "Aliasing", "Filter", "Pitch" }, targets { "Multiple", "Pitch", "Level", "Attack", "Decay", "Sustain", "Release" };
+        if (hasOps) modules.add ("Operator");
+        modules.add ("LFO");
+        if (fourOps) targets.addArray ({ "Detune", "Sus Fade" });
+        choice (id + "Module", title + "Module", "Module", modules, SHAPE (module), "Which part of the synth this LFO moves. Pitch: all of it, every operator together. LFO: another LFO");
+        if (! hasOps)
+        {
+            setters.back() = [this, shape] (P& x, float v) { shape (x).module = moduleFrom (v); };
+            getters.back() = [shape] (P& x) { const int m = shape (x).module; return (float) (m == S::AliasLfo::otherLfo ? (int) S::AliasLfo::oper : m); };
+        }
+        choice (id + "FilterTarget", title + "Filter Target", "Target", { "Cutoff", "Resonance" }, SHAPE (filterTarget), "The filter control that this LFO moves. The filter must be on");
+        if (! hasOps) return;
+        choice (id + "Op", title + "Operator", "Operator", names, SHAPE (op), "The operator that this LFO moves");
+        choice (id + "OpTarget", title + "Operator Target", "Target", targets, SHAPE (opTarget), "What the LFO moves on that operator, in the chip's own steps except for Pitch. Notes that are already sounding follow too; Attack shows on the next ones");
+    }
+    void lfoLinks (int n)
+    {
+        const auto id = lfoId (n), title = lfoTitle (n);
+        const auto shape = lfoField (n);
+        juce::StringArray all { "LFO 1" };
+        for (int m = 0; m < moreLfos; ++m) all.add (lfoTitle (m).trimEnd());
+        toggle (id + "On", title + "On", "On", SHAPE (on), "Whether this LFO has been added");
+        toggle (id + "OneWay", title + "One Way", "One Way", SHAPE (oneWay), "Off: the LFO swings both ways from the knob's setting, and goes flat where the knob runs out of range. On: it starts at the knob's setting and goes up from there, or down if Amount is below 0");
+        choice (id + "Lfo", title + "Target LFO", "LFO", all, SHAPE (lfo), "The LFO that this one moves. It can be this one too");
+        choice (id + "LfoTarget", title + "LFO Target", "Target", { "Rate", "Amount" }, SHAPE (lfoTarget), "What it moves there. LFO 1's Amount is its Pitch, Filter and Level together");
+    }
+    void lfoPanel (int n)
+    {
+        const auto id = lfoId (n);
+        juce::StringArray controls;
+        for (auto* c : { "Module", "Op", "Lfo", "Target", "FilterTarget", "OpTarget", "LfoTarget", "Shape", "Rate", "Amount", "Delay", "Attack", "OneWay", "Sync" }) controls.add (id + c);
+        columns.back().advanced.push_back ({ { lfoTitle (n).trimEnd(), lfoColour, controls, -1, [this, n, id] (const ValueOf& v) { return lfoView ((size_t) n, id, v); },
+            [this, id] (const juce::String& control, const ValueOf& v)
+            {
+                using L = S::AliasLfo;
+                const int module = moduleFrom (v (id + "Module"));
+                const auto is = [&] (const char* c) { return control == id + c; };
+                return is ("Target") ? module == L::aliasing : is ("FilterTarget") ? module == L::filter : is ("Op") || is ("OpTarget") ? module == L::oper : is ("Lfo") || is ("LfoTarget") ? module == L::otherLfo
+                     : is ("OneWay") ? module != L::aliasing && ! (module == L::oper && juce::roundToInt (v (id + "OpTarget")) == L::level) : true;
+            }, n } });
     }
     // What the target really does, from the bottom of its range to the top. The same length of time at any rate, so that
     // rates can be compared; only a long Delay and Attack need more.
     EnvelopeView lfoView (size_t n, const juce::String& id, const ValueOf& v) const
     {
         using L = S::AliasLfo;
-        const auto o = readLfo (n, v);
+        auto o = readLfo (n, v);
         const bool aliasing = o.module == L::aliasing;
         const float delay = o.delayMs * 0.001f, steady = delay + o.attackMs * 0.001f, window = steady > 2.0f ? 12.0f : 4.0f;
         const float base = o.target == L::mix ? v ("crushMix") : o.target == L::clock ? v ("chipClock") * 0.01f : o.target == L::leak ? v ("leak") : o.target == L::jitter ? v ("crushJitter")
@@ -380,20 +435,25 @@ public:
 
         // Anything else: where the knob goes. A pitch has the whole height to itself, however small the movement.
         const auto knob = knobFor (o);
+        const bool depths = movesDepths (o), oneWay = o.goesOneWay(), driven = amountMoves (n, v);
         const float semitones = std::abs (o.semitones());
         const auto valueAt = [&] (float change) { return movedValue (knob, v (knob), change); };
         const auto reachOther = [&] (float change)
         {
-            if (o.movesPitch()) return semitones > 0.0f ? 0.5f + 0.5f * change / semitones : 0.5f;
+            if (o.movesPitch())
+            {
+                const float x = change / (semitones > 0.0f ? semitones : 24.0f);
+                return std::clamp (! oneWay ? 0.5f + 0.5f * x : o.amount < 0.0f ? 1.0f + x : x, 0.0f, 1.0f);
+            }
+            if (depths) return std::clamp (0.5f + 0.5f * change, 0.0f, 1.0f);
             if (knob.isEmpty()) return std::clamp (1.0f - change, 0.0f, 1.0f);          // the YM2413's carrier, which starts at full level
             const auto& d = params[(size_t) indexOf (knob)];
-            const float x = knob == "cutoff" ? std::log (valueAt (change) / d.min) / std::log (d.max / d.min) : (valueAt (change) - d.min) / (d.max - d.min);
+            const float x = isOctaves (knob) ? std::log (valueAt (change) / d.min) / std::log (d.max / d.min) : (valueAt (change) - d.min) / (d.max - d.min);
             return d.reversed ? 1.0f - x : x;
         };
         const auto offset = [&] (float phase, float held) { return aliasing ? psr::AliasModulation::offset (o, phase, held) : psr::AliasModulation::change (o, phase, held); };
         const auto reach = [&] (float add, float fade = 1.0f) { return aliasing ? reachAliasing (add, fade) : reachOther (add * fade); };
-        const bool oneWay = aliasing || (o.module == L::oper && o.opTarget == L::level);
-        const float to = oneWay ? o.amount : o.movesPitch() ? semitones : 0.5f * std::abs (o.amount), from = oneWay ? 0.0f : -to;
+        const float to = oneWay ? (o.movesPitch() ? o.semitones() : o.amount) : o.movesPitch() ? semitones : 0.5f * std::abs (o.amount), from = oneWay ? 0.0f : -to;
         const bool moves = std::abs (reach (to) - reach (from)) > 1e-4f;
         EnvelopeView view;
         if (delay > 0.0f) view.curve.add (0, reach (0, 0));
@@ -407,8 +467,17 @@ public:
         }
         if (! aliasing)
         {
-            view.why = o.amount == 0.0f ? "turn up Amount" : o.module == L::filter && v ("filterType") < 0.5f ? "turn on the filter" : moves ? "" : ! oneWay ? "turn up Amount" : o.amount > 0.0f ? "turn the target up" : "already at the top";
-            if (o.movesPitch())      view.note = juce::String::fromUTF8 ("\xc2\xb1") + juce::String (semitones, 2) + " st";
+            const bool level = o.module == L::oper && o.opTarget == L::level;
+            const auto other = o.lfo == 0 ? juce::String ("LFO 1") : lfoTitle (o.lfo - 1).trimEnd();
+            const auto idle = [&]                               // why moving another LFO does nothing
+            {
+                if (o.module != L::otherLfo) return false;
+                if (o.lfo == 0) return v ("lfoPitch") + v ("lfoFilter") + v ("lfoAmp") <= 0.0f;
+                return v (lfoId (o.lfo - 1) + "On") > 0.5f && o.lfoTarget == L::lfoSpeed && v (lfoId (o.lfo - 1) + "Amount") == 0.0f && ! amountMoves ((size_t) o.lfo - 1, v);
+            };
+            view.why = o.amount == 0.0f && ! driven ? "turn up Amount" : o.module == L::otherLfo && o.lfo > 0 && v (lfoId (o.lfo - 1) + "On") < 0.5f ? "add " + other + " first" : idle() ? "turn up " + other : o.module == L::filter && v ("filterType") < 0.5f ? "turn on the filter" : moves || driven ? "" : ! oneWay ? "turn up Amount" : (o.amount > 0.0f) == level ? "turn the target up" : "turn the target down";
+            if (o.movesPitch())      view.note = (oneWay ? juce::String (o.amount < 0.0f ? "-" : "+") : juce::String::fromUTF8 ("\xc2\xb1")) + juce::String (semitones, 2) + " st";
+            else if (depths)         view.note = juce::String (juce::roundToInt (100.0f * (1.0f + std::min (from, to)))) + " to " + juce::String (juce::roundToInt (100.0f * (1.0f + std::max (from, to)))) + " %";
             else if (knob.isEmpty()) view.note = "down to " + juce::String (juce::roundToInt (-48.0f * to)) + " dB";
             else
             {
@@ -416,14 +485,18 @@ public:
                 const bool up = reach (to) >= reach (from);
                 const auto say = [&] (float change) { const float x = valueAt (change); return d.text (knob == "cutoff" ? std::round (x) : x); };
                 view.note = say (up ? from : to) + " to " + say (up ? to : from);
+                const float wanted = isOctaves (knob) ? 10.0f * std::abs (to) / std::log2 (d.max / d.min) : std::abs (to);
+                if (std::abs (reach (to) - reach (0)) < wanted - 0.07f || (! oneWay && std::abs (reach (from) - reach (0)) < wanted - 0.07f)) view.note << ", cut off";
             }
+            if (driven && o.amount == 0.0f) view.note = "Amount is moved";
         }
-        else view.why = o.target == L::none ? "choose a target" : o.amount == 0.0f ? "turn up Amount" : ! moves ? (o.target == L::mix ? "turn up Mix" : o.amount * direction > 0.0f ? "turn the target down" : "turn the target up")
+        else view.why = o.target == L::none ? "choose a target" : o.amount == 0.0f && ! driven ? "turn up Amount" : ! moves && ! driven ? (o.target == L::mix ? "turn up Mix" : o.amount * direction > 0.0f ? "turn the target down" : "turn the target up")
                  : o.target == L::jitter && v ("crushRate") >= 49999.0f && ! aliasLfoTo (v, L::crushRate) ? "needs Crush Rate" : o.target == L::leak && v ("resample") > 0.5f ? "needs Clean output" : o.target == L::mix && ! aliases (v) ? "no aliasing set" : "";
         view.amount = view.why.isEmpty() ? 1.0f : 0.0f;
 
         // The dot crosses the graph, then goes back by whole cycles to where the LFO had just faded in.
         const auto now = engine.liveLfo (n);
+        if (driven) o.amount = now.amount;                      // the line is what the knobs say; the dot is where it really is
         float at = now.ms * 0.001f;
         if (at >= steady)
         {
@@ -483,7 +556,7 @@ public:
         if (! isDrums) main.add ("voices");
         while (main.size() < 3) main.insert (0, "");
         main.add ("level");
-        RowSpec last { { "LFO", lfoColour, lfo }, { "OUTPUT", outColour, output } };
+        RowSpec last { { isDrums ? "LFO" : "LFO 1", lfoColour, lfo }, { "OUTPUT", outColour, output } };
         std::vector<RowSpec> advanced { { filterPanel ("FILTER", filter) }, last, { { "ALIASING", aliasColour, aliasing } } };
         if (! extra.empty()) advanced.insert (advanced.begin(), extra);
         columns.push_back ({ isDrums ? "ALL DRUMS" : "MASTER", main, advanced });

@@ -319,6 +319,97 @@ static void mixCoversEverything()
         matches ("LFO 3 on the carrier's Level", m, L::oper, L::level, 1, 0.25f, [] (auto& p) { p.shape.level -= 12; });
     }
 
+    // One Way, more LFOs, and LFOs on LFOs
+    {
+        using L = ShapeParams::AliasLfo;
+        Opq::Params q;
+        q.patch = opqPresets[0].patch;
+        q.patch.algorithm = 5;
+        q.patch.ops[1].mult = 0;
+        const auto listen = [] (const Opq::Params& p, double skip = 0.0) { Rig<Opq> r (p); r.midi (0x90, 60, 110); if (skip > 0.0) r.run (skip); return r.run (0.3); };
+        const auto with = [&] (size_t n, auto edit) { auto p = q; auto& o = p.shape.aliasLfos[n]; o.on = true; o.rate = 1; o.sync = true; o.shape = ShapeParams::square; edit (o); return p; };
+
+        // Triangle on a Multiple of 0: every step up and down in turn, with no gap; both ways it is stuck at 0 half the time.
+        for (bool oneWay : { false, true })
+        {
+            auto p = with (0, [&] (auto& o) { o.shape = ShapeParams::triangle; o.module = L::oper; o.op = 1; o.amount = 1; o.oneWay = oneWay; });
+            AliasModulation m;
+            m.noteOn (p.shape, true);
+            std::array<int, 16> spent {};
+            int jumps = 0, last = 0;
+            for (int i = 0; i < 1000; ++i)
+            {
+                m.apply (p.shape, 1.0f);
+                auto moved = p;
+                OpqCore::modulate (moved, 1, L::multiple, m.ops[0].change);
+                const int mult = moved.patch.ops[1].mult;
+                jumps += std::abs (mult - last) > 1;
+                last = mult;
+                ++spent[(size_t) mult];
+            }
+            std::snprintf (text, sizeof text, "a triangle on Multiple 0, %s: at 0 for %.0f %% of the time, highest %d, %d jumps", oneWay ? "One Way" : "both ways", spent[0] * 0.1, (int) (std::find_if (spent.rbegin(), spent.rend(), [] (int n) { return n > 0; }).base() - spent.begin()) - 1, jumps);
+            check (jumps == 0 && (oneWay ? spent[0] < 60 && spent[15] > 20 : spent[0] > 500), text);
+        }
+
+        const auto plain = listen (q);
+        const auto up = with (1, [] (auto& o) { o.module = L::oper; o.op = 1; o.amount = 0.2f; o.oneWay = true; });
+        auto byHand = q; byHand.patch.ops[1].mult = 3;
+        std::snprintf (text, sizeof text, "One Way on Multiple, high half: %.0f dB from the knob set by hand", level (listen (byHand), listen (up)));
+        check (level (listen (byHand), listen (up)) < -50, text);
+        {
+            auto p = q; p.shape.filterType = ShapeParams::lowPass12; p.shape.cutoff = 500;
+            const auto later = listen (p, 0.55);
+            auto& o = p.shape.aliasLfos[0]; o.sync = o.oneWay = true; o.shape = ShapeParams::square; o.rate = 1; o.module = L::filter; o.amount = 0.3f;
+            const float back = level (later, listen (p, 0.55));
+            o.oneWay = false;
+            const float both = level (later, listen (p, 0.55));
+            std::snprintf (text, sizeof text, "on Cutoff, low half: %.0f dB from no LFO with One Way, %.0f dB both ways", back, both);
+            check (back < -60 && both > -20, text);
+        }
+
+        const auto gone = with (5, [] (auto& o) { o.module = L::pitch; o.amount = 0.5f; o.on = false; }), last = with (6, [] (auto& o) { o.module = L::pitch; o.amount = 0.5f; });
+        check (listen (gone) == plain && level (plain, listen (last)) > -20, "an LFO that isn't there does nothing; LFO 8 works like the others");
+
+        // A square on LFO 2's Amount and Rate, against LFO 2 with that Amount and Rate
+        const auto slow = [] (auto& o) { o.shape = ShapeParams::sine; o.module = L::pitch; o.amount = 0.2f; o.rate = 4; };
+        const auto base = with (0, slow);
+        for (int target : { (int) L::lfoSpeed, (int) L::lfoDepth })
+        {
+            auto driven = base, set = base;
+            auto& o = driven.shape.aliasLfos[3];
+            o.on = o.sync = o.oneWay = true; o.shape = ShapeParams::square; o.rate = 1; o.module = L::otherLfo; o.lfo = 1; o.lfoTarget = target; o.amount = 0.1f;
+            if (target == L::lfoSpeed) set.shape.aliasLfos[0].rate = 8; else set.shape.aliasLfos[0].amount = 0.4f;
+            const auto x = listen (driven);
+            std::snprintf (text, sizeof text, "LFO 5 on LFO 2's %s: %.0f dB from the knob set by hand, %.0f dB from no LFO 5", target == L::lfoSpeed ? "Rate" : "Amount", level (listen (set), x), level (listen (base), x));
+            check (level (listen (set), x) < -25 && level (listen (base), x) > level (listen (set), x) + 15, text);
+        }
+        // LFO 1's depths
+        {
+            auto p = q; p.shape.lfoPitch = 1; p.shape.lfoRate = 4;
+            auto driven = p, set = p; set.shape.lfoPitch = 1.5f;
+            auto& o = driven.shape.aliasLfos[0];
+            o.sync = o.oneWay = true; o.shape = ShapeParams::square; o.rate = 1; o.module = L::otherLfo; o.lfo = 0; o.lfoTarget = L::lfoDepth; o.amount = 0.5f;
+            const auto x = listen (driven);
+            std::snprintf (text, sizeof text, "LFO 2 on LFO 1's Amount: %.0f dB from its Pitch set by hand, %.0f dB from no LFO 2", level (listen (set), x), level (listen (p), x));
+            check (level (listen (set), x) < -25 && level (listen (p), x) > level (listen (set), x) + 15, text);
+        }
+        // All seven in a circle and on themselves, as hard as they go
+        {
+            auto p = q;
+            for (size_t n = 0; n < ShapeParams::moreLfos; ++n)
+            {
+                auto& o = p.shape.aliasLfos[n];
+                o.on = true; o.rate = 60; o.amount = n % 2 ? -1.0f : 1.0f; o.shape = (int) n % 6; o.module = L::otherLfo; o.lfo = n == 3 ? 4 : (int) ((n + 1) % 8); o.lfoTarget = (int) n % 2; o.oneWay = n % 3 == 0;
+            }
+            p.shape.lfoPitch = 12; p.shape.lfoFilter = 3; p.shape.lfoAmp = 1;
+            Rig<Opq> a (p), b (p);
+            for (auto* r : { &a, &b }) r->midi (0x90, 60, 110);
+            const auto x = a.run (3), y = b.run (3);
+            float peak = 0; for (float v : x) peak = std::isfinite (v) ? std::max (peak, std::abs (v)) : 99.0f;
+            check (x == y && peak > 0.01f && peak <= 1.0f, "LFOs moving each other in a circle stay bounded, and repeat");
+        }
+    }
+
     // LFO 2 and 3 with Delay and Attack: nothing until the delay is over, then gradually more
     {
         for (bool sync : { true, false })

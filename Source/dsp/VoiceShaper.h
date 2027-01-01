@@ -45,30 +45,37 @@ struct ShapeParams
     bool mixSmooth = false;                     // off: mix moves in steps of one control block
     float bitsLost = 0.0f;                      // taken off crushBits by the LFOs below, in fractions too
     float pitchMoved = 0.0f, levelLost = 0.0f;  // and what they do to the pitch in semitones, and to the level in dB
-    // Two more LFOs. On the aliasing controls they add between nothing and 'amount',
+    // More LFOs, numbered from 2 on the panel; the first two are there from the start. On the aliasing controls they add between nothing and 'amount',
     // except that for mix they work like its envelope: crushMix is always the most there can be, and 0 is none.
     // For the crusher's rate and bits a positive amount means more crushing, so a lower number; 1 is the whole range.
     struct AliasLfo
     {
         enum Target { none, mix, clock, leak, jitter, crushRate, crushBits };
         int target = none, shape = triangle;    // target: while module is aliasing
-        enum Module { aliasing, filter, pitch, oper };
+        enum Module { aliasing, filter, pitch, oper, otherLfo };
         enum OpTarget { multiple, opPitch, level, attackTime, decayTime, sustainLevel, releaseTime, detune, sustainFade };
+        enum LfoTarget { lfoSpeed, lfoDepth };
+        int lfo = 0, lfoTarget = lfoSpeed;      // lfo 0 is the one above, the others are aliasLfos[lfo - 1]. It may be this one
+        bool on = true;
+        bool oneWay = false;                    // from the knob to one side of it, as on the aliasing controls, instead of both ways
         int module = aliasing, filterTarget = 0, op = 0, opTarget = multiple;              // filterTarget: cutoff, resonance
         float rate = 1.0f, amount = 0.5f;
         bool movesPitch() const { return module == pitch || (module == oper && opTarget == opPitch); }
         float semitones() const { return 24.0f * amount * amount * amount; }               // fine at the low end, for vibrato
         bool sync = false;                      // on: every note restarts it
         float delayMs = 0.0f, attackMs = 0.0f;  // stays at the knob's value, then fades in. Without sync, only from a note played in silence
-        bool reaches (int aliasingTarget) const { return module == aliasing && target == aliasingTarget; }
+        bool goesOneWay() const { return oneWay || module == aliasing || (module == oper && opTarget == level); }
+        bool reaches (int aliasingTarget) const { return on && module == aliasing && target == aliasingTarget; }
         float fade (float ms) const { return ms < delayMs ? 0.0f : ms - delayMs >= attackMs ? 1.0f : (ms - delayMs) / attackMs; }
     };
-    std::array<AliasLfo, 2> aliasLfos;
+    static constexpr size_t moreLfos = 7;
+    std::array<AliasLfo, moreLfos> aliasLfos = startingLfos();
+    static std::array<AliasLfo, moreLfos> startingLfos() { std::array<AliasLfo, moreLfos> x; for (size_t i = 2; i < moreLfos; ++i) x[i].on = false; return x; }
 
     // Hosts keep parameters as fractions of their range, so 100 % can come back as 99.99999.
     double clockRatio() const { return std::abs (chipClock - 100.0f) < 0.01f ? 1.0 : std::clamp (chipClock, 5.0f, 200.0f) * 0.01; }
     static float share (float amount, float wave) { return 1.0f - std::max (0.0f, amount) + amount * wave; }     // of crushMix; wave 0-1
-    bool moves (int target) const { return aliasLfos[0].reaches (target) || aliasLfos[1].reaches (target); }
+    bool moves (int target) const { for (auto& o : aliasLfos) if (o.reaches (target)) return true; return false; }
     // Mix blends towards the clean sound, and at another chip clock that takes a second chip. This says when to run it:
     // early, because it can't join a note halfway without a new attack.
     bool needsCleanChip() const { return clockRatio() != 1.0 || crushMix < 1.0f || mixEnv != 0.0f || moves (AliasLfo::clock) || moves (AliasLfo::mix); }
@@ -96,39 +103,56 @@ inline float lfoValue (int shape, float p, float held)          // -1 to 1
     }
 }
 
-// LFO 2 and 3, shared by all voices. Triangle and sine set out from the knob's own value.
+// LFO 2 and up, shared by all voices. One that moves another LFO does so a control block later, so they may go in circles. Triangle and sine set out from the knob's own value.
 class AliasModulation
 {
 public:
     struct OpChange { int op = -1, target = 0; float change = 0.0f; };                  // op -1: none
-    std::array<OpChange, 2> ops {};                             // for the core to carry out, after apply()
+    static constexpr size_t N = ShapeParams::moreLfos;
+    std::array<OpChange, N> ops {};                             // for the core to carry out, after apply()
     void reset() { *this = {}; }
     void noteOn (const ShapeParams& p, bool fromSilence)
     {
-        for (size_t i = 0; i < 2; ++i)
+        for (size_t i = 0; i < N; ++i)
         {
             const auto& o = p.aliasLfos[i];
             if (o.sync) phase[i] = 0.0f;
             if (o.sync || (fromSilence && o.delayMs + o.attackMs > 0.0f)) age[i] = cycles[i] = 0.0f;
         }
     }
-    struct Position { float ms = 0.0f, cycles = 0.0f, phase = 0.0f, held = 0.0f; };     // since it started; whole cycles since the delay
-    Position position (size_t i) const { return { age[i], cycles[i], phase[i], held[i] }; }
+    struct Position { float ms = 0.0f, cycles = 0.0f, phase = 0.0f, held = 0.0f, amount = 0.0f; };     // since it started; whole cycles since the delay; amount as other LFOs have it
+    Position position (size_t i) const { return { age[i], cycles[i], phase[i], held[i], amounts[i] }; }
     ShapeParams apply (ShapeParams p, float ms)
     {
         auto lfos = p.aliasLfos;
-        for (size_t i = 0; i < 2; ++i)
+        const auto pushed = push;
+        push = {};
+        for (size_t i = 0; i < N; ++i)
         {
             auto& o = lfos[i];
+            ops[i].op = -1;
+            if (! o.on) { phase[i] = held[i] = age[i] = cycles[i] = amounts[i] = 0.0f; continue; }
+            if (const auto& by = pushed[i + 1]; by.rate != 0.0f)   o.rate = std::clamp (o.rate * std::exp2 (10.0f * by.rate), 0.02f, 60.0f);
+            if (const auto& by = pushed[i + 1]; by.amount != 0.0f) o.amount = std::clamp (o.amount + 2.0f * by.amount, -1.0f, 1.0f);
+            amounts[i] = o.amount;
             const bool waiting = age[i] < o.delayMs;
             const float fade = o.fade (age[i]);
             age[i] += ms;
-            ops[i].op = -1;
             if (o.module != ShapeParams::AliasLfo::aliasing)
             {
                 const float x = change (o, phase[i], held[i]) * fade;
                 if (o.module == ShapeParams::AliasLfo::pitch)    p.pitchMoved += x;
-                else if (o.module == ShapeParams::AliasLfo::oper) ops[i] = { o.op, o.opTarget, x };
+                else if (o.module == ShapeParams::AliasLfo::oper)
+                {
+                    size_t same = 0;                            // one that is already moving the same thing
+                    while (same < i && (ops[same].op != o.op || ops[same].target != o.opTarget)) ++same;
+                    if (same < i) ops[same].change += x; else ops[i] = { o.op, o.opTarget, x };
+                }
+                else if (o.module == ShapeParams::AliasLfo::otherLfo)
+                {
+                    auto& to = push[(size_t) std::clamp (o.lfo, 0, (int) N)];
+                    (o.lfoTarget == ShapeParams::AliasLfo::lfoSpeed ? to.rate : to.amount) += x;
+                }
                 else if (o.filterTarget == 0)                    p.cutoff = std::clamp (p.cutoff * std::exp2 (10.0f * x), 20.0f, 20000.0f);
                 else                                             p.resonance = std::clamp (p.resonance + x, 0.0f, 1.0f);
             }
@@ -153,23 +177,32 @@ public:
                 held[i] = (float) (random >> 16) / 32767.5f - 1.0f;
             }
         }
+        if (push[0].rate != 0.0f) p.lfoRate = std::clamp (p.lfoRate * std::exp2 (10.0f * push[0].rate), 0.05f, 60.0f);
+        if (push[0].amount != 0.0f)                             // its three depths, in proportion
+        {
+            const float scale = std::max (0.0f, 1.0f + push[0].amount);
+            p.lfoPitch = std::min (p.lfoPitch * scale, 24.0f); p.lfoFilter = std::min (p.lfoFilter * scale, 5.0f); p.lfoAmp = std::min (p.lfoAmp * scale, 1.0f);
+        }
         return p;
     }
     // For everything but aliasing: semitones for a pitch, otherwise a share of the knob's range. Swings both ways by up to
-    // half of it, except for levels: those go down from the knob, by up to all of it, or up if the amount is negative.
+    // half of it, or with oneWay from the knob to one side by up to all of it. Levels: they go down from the knob, by up to all of it, or up if the amount is negative.
     static float change (const ShapeParams::AliasLfo& o, float phase, float held)
     {
-        if (o.module == ShapeParams::AliasLfo::oper && o.opTarget == ShapeParams::AliasLfo::level) return offset (o, phase, held);
+        if (o.goesOneWay()) return offset (o, phase, held, o.movesPitch() ? o.semitones() : o.amount);
         return (o.movesPitch() ? o.semitones() : 0.5f * o.amount) * lfoValue (o.shape, phase, held);
     }
     // From 0 to 'amount'.
-    static float offset (const ShapeParams::AliasLfo& o, float phase, float held)
+    static float offset (const ShapeParams::AliasLfo& o, float phase, float held) { return offset (o, phase, held, o.amount); }
+    static float offset (const ShapeParams::AliasLfo& o, float phase, float held, float size)
     {
         const float at = o.shape == ShapeParams::triangle || o.shape == ShapeParams::sine ? phase + 0.75f : phase;
-        return o.amount * (0.5f + 0.5f * lfoValue (o.shape, at - std::floor (at), held));
+        return size * (0.5f + 0.5f * lfoValue (o.shape, at - std::floor (at), held));
     }
 private:
-    std::array<float, 2> phase {}, held {}, age {}, cycles {};
+    struct Push { float rate = 0.0f, amount = 0.0f; };
+    std::array<Push, N + 1> push {};                            // from the last control block: what LFOs do to LFO 1, 2, 3...
+    std::array<float, N> phase {}, held {}, age {}, cycles {}, amounts {};
     uint32_t random = 0x7654321u;
 };
 

@@ -2,7 +2,7 @@
 //
 // A Core supplies: numVoices, nativeRate, Params (with a ShapeParams 'shape'), and
 //   reset()  setClock (ratio)  setParams (Params)  tick (float* voices)
-//   static modulate (Params&, op, AliasLfo::OpTarget, change)  for LFO 2 and 3, as AliasModulation::change gives it
+//   static modulate (Params&, op, AliasLfo::OpTarget, change)  for LFO 2 and up, as AliasModulation::change gives it
 //   keyOn (v, velocity)  keyOff (v)  setPitch (v, midiNote)
 #pragma once
 #include <atomic>
@@ -47,7 +47,7 @@ public:
     AliasModulation::Position liveLfo (size_t i) const
     {
         const auto& x = lfoPosition[i];
-        return { x[0].load (std::memory_order_relaxed), x[1].load (std::memory_order_relaxed), x[2].load (std::memory_order_relaxed), x[3].load (std::memory_order_relaxed) };
+        return { x[0].load (std::memory_order_relaxed), x[1].load (std::memory_order_relaxed), x[2].load (std::memory_order_relaxed), x[3].load (std::memory_order_relaxed), x[4].load (std::memory_order_relaxed) };
     }
 
     void setParams (const Params& p) { params = p; untilControl = 0; }
@@ -127,7 +127,7 @@ private:
         const auto store = [] (auto& to, std::initializer_list<float> from) { size_t i = 0; for (float x : from) to[i++].store (x, std::memory_order_relaxed); };
         const auto e = shaper.mixEnvelope (newest);
         store (mixPosition, { (float) e.stage, e.ms, e.level });
-        for (size_t i = 0; i < 2; ++i) { const auto o = modulation.position (i); store (lfoPosition[i], { o.ms, o.cycles, o.phase, o.held }); }
+        for (size_t i = 0; i < ShapeParams::moreLfos; ++i) { const auto o = modulation.position (i); store (lfoPosition[i], { o.ms, o.cycles, o.phase, o.held, o.amount }); }
         show (L::mix, shaper.mix (newest));
         show (L::clock, s.chipClock);
         show (L::leak, s.leak);
@@ -149,7 +149,7 @@ private:
     }
 
     Core core, clean;
-    Params params, moved;                                       // moved: with LFO 2 and 3 at work
+    Params params, moved;                                       // moved: with LFO 2 and up at work
     VoiceAllocator<N> voices;
     VoiceShaper<N> shaper;
     ChipOutput<N> output;
@@ -157,7 +157,7 @@ private:
     std::array<bool, N> used {};
     std::array<std::atomic<float>, 7> moving {};                // by AliasLfo::Target
     std::array<std::atomic<float>, 3> mixPosition {};
-    std::array<std::array<std::atomic<float>, 4>, 2> lfoPosition {};
+    std::array<std::array<std::atomic<float>, 5>, ShapeParams::moreLfos> lfoPosition {};
     int newest = 0;                                             // voice
     double rate = 48000.0;
     int untilControl = 0;

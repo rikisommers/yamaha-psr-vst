@@ -52,6 +52,23 @@ public:
     bool keyboardMode() const { auto* v = state.getRawParameterValue ("keyMode"); return v != nullptr && v->load() > 0.5f; }
     void setKeyboardMode (bool on) { setValue ((size_t) instrument->indexOf ("keyMode"), on ? 1.0f : 0.0f); }
     float padValue (int pad, const char* id) const;
+
+    // Groups of pads. One exists while it has a pad in it. Keyboard Mode plays the whole kit (-1) or a group.
+    int groupOf (int pad) const { return instrument->groups == 0 ? -1 : juce::roundToInt (padValue (pad, "group")) - 1; }       // or -1
+    int padsIn (int group) const;                   // one bit per pad
+    void setGroup (int pad, int group);             // the first pad gives the group its note
+    void ungroup (int group);
+    int freeGroup() const;                          // or -1
+    juce::String groupName (int group) const;
+    void setGroupName (int group, const juce::String& name);
+    int keyboardPlays() const { return instrument->groups == 0 ? -1 : juce::roundToInt (state.getRawParameterValue ("keyGroup")->load()) - 1; }
+    void setKeyboardPlays (int group) { setValue ((size_t) instrument->indexOf ("keyGroup"), (float) group + 1.0f); }
+    void playGroup (int group) { pressed.fetch_or (1 << (instrument->pads + 1 + group)); }                                      // or -1 for the whole kit
+    bool saveGroup (int group, const juce::File&);
+    juce::String loadGroup (const juce::File&, int& group);     // onto free pads; returns what went wrong, or nothing
+    juce::File groupFolder() const { return patchFolder().getChildFile ("Groups"); }
+    static constexpr const char* groupExtension = ".psrgroup";
+    std::vector<int> shownColumns() const;          // from left to right: pads, then each group with its pads, then All Pads
     const char* padDecayId (int pad) const;         // the decay that matters most for what the pad is playing
     static constexpr const char* soundExtension = ".psrsound";
 
@@ -66,7 +83,7 @@ public:
 
     // LFOs that come and go. One that has been removed keeps its number for the next.
     // In a kit these are the selected pad's, or those for all pads while that is what's open.
-    juce::String lfoPrefix() const { return instrument->pads == 0 ? juce::String() : editingAll ? juce::String (Instrument::allPads) : Instrument::padPrefix (selected); }
+    juce::String lfoPrefix() const { return instrument->pads == 0 ? juce::String() : editingAll ? juce::String (Instrument::allPads) : editedGroup >= 0 ? Instrument::groupPrefix (editedGroup) : Instrument::padPrefix (selected); }
     bool hasLfo (int n) const { auto* v = state.getRawParameterValue (lfoPrefix() + Instrument::lfoId (n) + "On"); return v != nullptr && v->load() > 0.5f; }
     int addLfo();                                   // returns which, or -1 when all are taken
     void removeLfo (int n);
@@ -76,7 +93,12 @@ public:
     int selected = 0;                               // column; for kits, also the pad the sound browser works on
     bool editing = false;                           // that column's advanced controls are open
     bool editingAll = false;                        // for kits: the open ones are All Pads', while a pad stays selected
-    int editedColumn() const { return editingAll ? instrument->pads : selected; }
+    int editedGroup = -1;                           // or a group's
+    int editedColumn() const { return editingAll ? instrument->pads : editedGroup >= 0 ? instrument->pads + 1 + editedGroup : selected; }
+    bool groupSelected = false;                     // the sound browser shows a group, or what the keyboard plays, instead of a pad
+    int selectedGroup = 0;
+    int foldedGroups = 0;                           // one bit for each whose pads are out of sight
+    int octave = 0;                                 // for notes typed on the computer's keyboard, up or down from the usual one
 
     const std::unique_ptr<Instrument> instrument;
     juce::AudioProcessorValueTreeState state;
@@ -86,6 +108,8 @@ public:
 private:
     static juce::Identifier soundProperty (int pad) { return "sound" + juce::String (pad + 1); }
     void setPad (int pad, const char* id, float value);
+    Sound soundFrom (const juce::XmlElement&) const;
+    void writeSound (juce::XmlElement&, int pad) const;
     void nameSound (int pad, const juce::String& name);
     void setValue (size_t index, float value);
     bool edited (const std::vector<float>& from, size_t first, size_t count) const;

@@ -19,6 +19,8 @@ public:
     explicit PsrEditor (PsrProcessor&);
     ~PsrEditor() override;
     void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;           // notes, laid out as in a tracker
+    bool keyStateChanged (bool isKeyDown) override;
 
 private:
     struct Content : juce::Component
@@ -27,7 +29,14 @@ private:
         juce::String title, subtitle;
         juce::Colour accent;
     };
+    struct Strip : juce::Component              // a kit's columns, which scroll when there are many
+    {
+        void paint (juce::Graphics&) override;
+        void paintOverChildren (juce::Graphics&) override;
+        std::vector<std::pair<juce::Rectangle<int>, juce::Colour>> frames;      // one around each group and its pads
+    };
     void timerCallback() override;
+    void showColumn (int column);               // scrolls to it
     void showPatchMenu();
     void stepPatch (int delta);
     void savePatch();
@@ -39,6 +48,14 @@ private:
     void newKit();
     void showAddMenu();
     void listSounds (juce::PopupMenu&, const juce::String& current, std::function<void (const Sound&)> use);
+    void showGroupMenu();                       // for the selected pad
+    void selectGroup (int group);               // or -1 for the whole kit, in Keyboard Mode
+    void stepGroup (int delta);
+    void renameGroup (int group);
+    void saveGroup (int group);
+    bool groupBar() const;                      // the bar below the columns is a group's, or chooses what the keyboard plays
+    int barGroup() const;                       // that group; -1 is the whole kit
+    void releaseKeys (bool all);
     void select (int column);
     void toggleEdit (int column);
     void rebuildAdvanced();
@@ -55,16 +72,23 @@ private:
     PsrProcessor& psr;
     PanelLook look;
     Content content;                            // laid out at a fixed size, scaled to the window
+    Strip strip;
+    juce::Viewport scroller;
+    int lastShown = -1;                         // the column last scrolled to
     std::unique_ptr<juce::Component> scope;     // the output display
     std::unique_ptr<juce::Component> key;       // row names, where the columns share them
     juce::OwnedArray<juce::Component> columns, panels;
     const int contentWidth;
-    int columnsHeight = 0, soundBarTop = 0, shownPanels = 0, shownPads = -1, shownLfos = 0;
+    int columnsHeight = 0, soundBarTop = 0, shownPanels = 0, shownPads = -1, shownLfos = 0, shownPlays = -1;
+    std::vector<int> shownOrder;                // of the columns
+    struct TypedNote { int key, channel, note; };
+    std::vector<TypedNote> typed;               // that are held down
+    std::unique_ptr<juce::AlertWindow> nameBox;
     bool shownKeys = false;                     // a kit played as one instrument
     float zoom = 1.0f;                          // as the user last sized it
     bool fitting = false;
     juce::Label soundTitle;
-    juce::TextButton previousSound { "<" }, nextSound { ">" }, sound, play { "Play" }, saveSoundButton { "Save Sound..." }, copy { "Copy" }, paste { "Paste" }, add { "Add Instrument..." }, remove { "Remove" }, keyboardMode { "Keyboard Mode" };
+    juce::TextButton previousSound { "<" }, nextSound { ">" }, sound, play { "Play" }, saveSoundButton { "Save Sound..." }, copy { "Copy" }, paste { "Paste" }, add { "Add Instrument..." }, remove { "Remove" }, keyboardMode { "Keyboard Mode" }, groupButton { "Group" };
     juce::Label emptyKit;
     Sound clipboard;
     juce::TextButton previous { "<" }, next { ">" }, patch, save { "Save..." }, init { "Init" };

@@ -3,7 +3,7 @@
 namespace
 {
 const juce::Colour caseColour { 0xff1b1c1f }, panelColour { 0xff26282c }, lineColour { 0xff3c3f45 }, inkColour { 0xffe9e4d6 }, dimColour { 0xffa19d92 };
-constexpr int keyPanelWidth = 250;
+constexpr int keyPanelWidth = 250, scrollBarHeight = 11;
 constexpr int headerHeight = 48, scopeHeight = 58, columnsTop = headerHeight + scopeHeight, rowHeight = 76, footerHeight = 70;
 constexpr int columnTitle = 24, labelHeight = 14, knobHeight = 56, menuHeight = 32, triggerHeight = 62, editHeight = 28, soundBarHeight = 38;
 
@@ -19,6 +19,22 @@ public:
         setColour (textBoxTextColourId, inkColour);
         setColour (textBoxOutlineColourId, juce::Colours::transparentBlack);
         setTextBoxStyle (TextBoxBelow, false, 76, 14);
+        lookAndFeelChanged();
+    }
+    void lookAndFeelChanged() override
+    {
+        Slider::lookAndFeelChanged();                           // makes a new text box
+        for (auto* child : getChildren())
+            if (auto* box = dynamic_cast<juce::Label*> (child))     // squeeze a value rather than lose its unit in a narrow column
+            {
+                box->setBorderSize (juce::BorderSize<int> (0, 0, 0, 0));
+                box->setMinimumHorizontalScale (0.55f);
+            }
+    }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
+    {
+        if (std::abs (wheel.deltaX) > std::abs (wheel.deltaY) && findParentComponentOfClass<juce::Viewport>() != nullptr) Component::mouseWheelMove (e, wheel);      // scrolls the columns
+        else Slider::mouseWheelMove (e, wheel);
     }
     juce::String getTooltip() override { return name + ": " + getTextFromValue (getValue()) + (tip.isEmpty() ? juce::String() : "\n" + tip); }
     void parentHierarchyChanged() override
@@ -461,8 +477,17 @@ public:
         g.setFont (font (11.0f));
         g.drawText (top, r.removeFromTop (13), juce::Justification::left);
         g.setColour (getToggleState() ? caseColour : inkColour);
-        g.setFont (font (13.0f, true));
-        g.drawFittedText (name, r, juce::Justification::centredLeft, 2, 0.85f);
+        if (r.getWidth() >= 50)
+        {
+            g.setFont (font (13.0f, true));
+            g.drawFittedText (name, r, juce::Justification::centredLeft, 2, 0.85f);
+            return;
+        }
+        g.setFont (font (11.0f, true));                         // no room to wrap: the first word, then the rest, each cut to fit
+        const auto first = name.upToFirstOccurrenceOf (" ", false, false), rest = name.fromFirstOccurrenceOf (" ", false, false);
+        r = r.withSizeKeepingCentre (r.getWidth() + 4, rest.isEmpty() ? 14 : 28);
+        g.drawText (first, r.removeFromTop (14), juce::Justification::centredLeft, true);
+        g.drawText (rest, r, juce::Justification::centredLeft, true);
     }
 private:
     juce::Colour accent;
@@ -618,14 +643,36 @@ private:
     std::array<ColumnSpec::Role, 4> roles {};
 };
 
+// A dustbin.
+class BinButton : public juce::Button
+{
+public:
+    BinButton() : Button ({}) {}
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        getLookAndFeel().drawButtonBackground (g, *this, {}, over, down);
+        const auto c = getLocalBounds().toFloat().getCentre();
+        juce::Path bin;
+        bin.startNewSubPath (c.x - 5.0f, c.y - 3.5f); bin.lineTo (c.x + 5.0f, c.y - 3.5f);              // lid and handle
+        bin.startNewSubPath (c.x - 1.8f, c.y - 5.5f); bin.lineTo (c.x + 1.8f, c.y - 5.5f);
+        bin.startNewSubPath (c.x - 4.0f, c.y - 3.5f); bin.lineTo (c.x - 3.2f, c.y + 5.5f); bin.lineTo (c.x + 3.2f, c.y + 5.5f); bin.lineTo (c.x + 4.0f, c.y - 3.5f);
+        for (float x : { -1.3f, 1.3f }) { bin.startNewSubPath (c.x + x, c.y - 1.2f); bin.lineTo (c.x + x, c.y + 3.2f); }
+        g.setColour (inkColour);
+        g.strokePath (bin, juce::PathStrokeType (1.1f));
+    }
+};
+
+const juce::Colour groupColours[] { juce::Colour (0xff5fc9a8), juce::Colour (0xffe0b04f), juce::Colour (0xff7aa7e8), juce::Colour (0xffd17fc4) };
+static juce::String noteName (float note) { return juce::MidiMessage::getMidiNoteName (juce::roundToInt (note), true, true, 3); }
+
 // One drum, pad, operator or section: its main controls in a stack, trigger pads, and Edit for the rest.
 class Column : public juce::Component
 {
 public:
-    struct Actions { std::function<void()> touch, edit; };
+    struct Actions { std::function<void()> touch, edit, fold, rename, remove; };
 
     Column (PsrProcessor& p, int index, const StackRows& rows, Actions a)
-        : psr (p), spec (p.instrument->columns[(size_t) index]), pad (index < p.instrument->pads ? index : -1), stack (rows), hasTriggers (p.instrument->isDrums), actions (std::move (a))
+        : psr (p), spec (p.instrument->columns[(size_t) index]), pad (index < p.instrument->pads ? index : -1), group (p.instrument->pads > 0 && index > p.instrument->pads ? index - p.instrument->pads - 1 : -1), stack (rows), hasTriggers (p.instrument->isDrums), actions (std::move (a))
     {
         for (int i = 0; i < spec.main.size(); ++i)
             cells.push_back (spec.main[i].isEmpty() || spec.main[i] == "decay" ? nullptr : make (spec.main[i], stack.needsLabel (*p.instrument, spec.main[i], (size_t) i)
@@ -644,6 +691,21 @@ public:
             padButton = new PadButton (p.instrument->accent);
             padButton->onClick = [this] { actions.touch(); psr.playPad (pad); };
             triggers.add (padButton);
+            bin.setTitle ("Remove " + spec.title);
+            bin.setTooltip ("Take this instrument out of the kit. Add Instrument can put the last one back");
+            bin.onClick = [this] { actions.remove(); };
+            addAndMakeVisible (bin);
+        }
+        if (group >= 0)
+        {
+            padButton = new PadButton (p.instrument->accent);
+            padButton->onClick = [this] { actions.touch(); psr.playGroup (group); };
+            triggers.add (padButton);
+            fold.onClick = [this] { actions.fold(); };
+            fold.setTooltip ("Show or hide the group's pads");
+            fold.setColour (juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+            fold.setColour (juce::TextButton::textColourOffId, caseColour);
+            addAndMakeVisible (fold);
         }
         for (auto* b : triggers) addAndMakeVisible (b);
         if (! spec.advanced.empty())
@@ -655,7 +717,7 @@ public:
             addAndMakeVisible (edit);
         }
         if (spec.diagram) { diagram = std::make_unique<AlgorithmDiagram> (p.instrument->accent); addAndMakeVisible (*diagram); }
-        if (pad >= 0) addMouseListener (this, true);
+        if (p.instrument->pads > 0) addMouseListener (this, true);
         refresh (false, false);
     }
 
@@ -676,7 +738,21 @@ public:
                 cells[(size_t) spec.main.indexOf ("decay")] = make (Instrument::padPrefix (pad) + id, false);
                 resized();
             }
-            padButton->show (psr.keyboardMode() ? juce::String ("All keys") : juce::MidiMessage::getMidiNoteName (juce::roundToInt (psr.padValue (pad, "note")), true, true, 3), psr.soundName (pad), isSelected);
+            const int in = psr.groupOf (pad), plays = psr.keyboardPlays();
+            padButton->show (psr.keyboardMode() ? (plays < 0 || plays == in ? "All keys" : "Silent") : in >= 0 ? "Layer" : noteName (psr.padValue (pad, "note")), psr.soundName (pad), isSelected);
+            if (in != member) { member = in; repaint(); }
+        }
+        if (group >= 0)
+        {
+            const auto get = [this] (const char* id) { return psr.state.getRawParameterValue (Instrument::groupPrefix (group) + id)->load(); };
+            const int plays = psr.keyboardPlays();
+            const auto name = psr.groupName (group);
+            padButton->show (psr.keyboardMode() ? (plays < 0 || plays == group ? "All keys" : "Silent") : noteName (get ("note")) + (get ("across") > 0.5f ? " +" : ""), name, isSelected);
+            const bool folded = ((psr.foldedGroups >> group) & 1) != 0;
+            fold.setButtonText (folded ? "+" : "-");
+            fold.setTitle ((folded ? "Show the pads of " : "Hide the pads of ") + name);
+            edit.setTitle ("Edit " + name);
+            if (name != title) { title = name; repaint(); }
         }
         const ValueOf value = [this] (const juce::String& id) { return psr.state.getRawParameterValue (id)->load(); };
         if (spec.role)
@@ -691,21 +767,25 @@ public:
         if (selected != isSelected) { selected = isSelected; repaint(); }
     }
 
-    void mouseDown (const juce::MouseEvent& e) override { if (pad >= 0 && e.eventComponent != &edit) actions.touch(); }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.eventComponent == &edit || e.eventComponent == &fold || e.eventComponent == &bin) return;
+        if (pad >= 0 || group >= 0 || (e.eventComponent == this && e.y < columnTitle)) actions.touch();         // All Pads only by its title
+    }
+    void mouseDoubleClick (const juce::MouseEvent& e) override { if (group >= 0 && e.eventComponent == this && e.y < columnTitle) actions.rename(); }
 
     void paint (juce::Graphics& g) override
     {
         const auto r = getLocalBounds().toFloat().reduced (2.0f);
         const auto accent = psr.instrument->accent;
-        const auto title = r.withHeight ((float) columnTitle - 4.0f);
-        g.setColour (panelColour);
+        const auto bar = r.withHeight ((float) columnTitle - 4.0f);
+        g.setColour (group < 0 ? panelColour : panelColour.brighter (0.05f).interpolatedWith (groupColours[group], 0.13f));     // a group's own column stands out from its pads
         g.fillRoundedRectangle (r, 5.0f);
-        g.setColour (selected ? accent : juce::Colour (0xff4a4d54));
-        g.fillRoundedRectangle (title, 5.0f);
-        if (selected) g.drawRoundedRectangle (r, 5.0f, 1.5f);
-        g.setColour (selected ? caseColour : inkColour);
+        g.setColour (selected ? accent : group >= 0 ? dimColour : juce::Colour (0xff4a4d54));
+        g.fillRoundedRectangle (bar, 5.0f);
+        g.setColour (selected || group >= 0 ? caseColour : inkColour);
         g.setFont (font (13.0f, true));
-        g.drawText (spec.title, title, juce::Justification::centred);
+        g.drawFittedText (group >= 0 ? title : spec.title, bar.toNearestInt().withTrimmedLeft (group >= 0 ? 16 : 0).reduced (2, 0), juce::Justification::centred, 1, 0.6f);
         if (! spec.role) return;
         const bool main = role == ColumnSpec::mainCarrier;      // in the gap over the first knob
         const auto label = juce::Rectangle<float> (r.getX(), (float) columnTitle, r.getWidth(), (float) labelHeight).withSizeKeepingCentre (86.0f, 13.0f);
@@ -719,7 +799,10 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (5, 0).withTrimmedTop (columnTitle).withTrimmedBottom (4);
-        edit.setBounds (r.removeFromBottom (editHeight).reduced (0, 2));
+        auto bottom = r.removeFromBottom (editHeight).reduced (0, 2);
+        if (pad >= 0) bin.setBounds (bottom.removeFromRight (24));
+        edit.setBounds (bottom.withTrimmedRight (pad >= 0 ? 2 : 0));
+        fold.setBounds (2, 3, 18, columnTitle - 6);
         if (hasTriggers)
         {
             const auto area = r.removeFromBottom (triggerHeight).reduced (0, 1);
@@ -754,6 +837,11 @@ private:
     PsrProcessor& psr;
     const ColumnSpec& spec;
     const int pad;                              // -1 unless this is one of a kit's pads
+    const int group;                            // or a group of them
+    int member = -1;                            // the group a pad is in
+    juce::String title;                         // a group's name
+    juce::TextButton fold;
+    BinButton bin;
     const StackRows stack;
     const bool hasTriggers;
     Actions actions;
@@ -920,10 +1008,20 @@ PsrEditor::PsrEditor (PsrProcessor& p)
         content.addAndMakeVisible (*key);
         key->setBounds (8, columnsTop, KeyColumn::width, columnsHeight);
     }
+    if (kit)
+    {
+        columnsHeight += scrollBarHeight;
+        scroller.setViewedComponent (&strip, false);
+        scroller.setScrollBarsShown (false, true);
+        scroller.setScrollBarThickness (scrollBarHeight - 2);
+        scroller.getHorizontalScrollBar().setColour (juce::ScrollBar::thumbColourId, dimColour);
+        content.addAndMakeVisible (scroller);
+    }
     for (int i = 0; i < count; ++i)
     {
-        auto* column = columns.add (new Column (p, i, stack, { [this, i] { select (i); }, [this, i] { toggleEdit (i); } }));
-        content.addAndMakeVisible (column);
+        auto* column = columns.add (new Column (p, i, stack, { [this, i] { select (i); }, [this, i] { toggleEdit (i); }, [this, i] { psr.foldedGroups ^= 1 << (i - psr.instrument->pads - 1); timerCallback(); }, [this, i] { renameGroup (i - psr.instrument->pads - 1); }, [this, i] { psr.removePad (i); timerCallback(); } }));
+        if (kit && i != instrument.pads) strip.addChildComponent (column);
+        else content.addAndMakeVisible (column);
     }
     layoutColumns();
     if (instrument.pads > 0) addSoundBar();
@@ -941,28 +1039,111 @@ PsrEditor::PsrEditor (PsrProcessor& p)
         content.addChildComponent (keys);
     }
 
+    keys.setWantsKeyboardFocus (false);                          // the editor plays typed notes, wherever in it the focus is
+    keys.clearKeyMappings();
+    setWantsKeyboardFocus (true);
     setResizable (true, true);
     rebuildAdvanced();
     timerCallback();
     startTimerHz (8);
 }
 
-PsrEditor::~PsrEditor() { setLookAndFeel (nullptr); }
+PsrEditor::~PsrEditor() { releaseKeys (true); nameBox = nullptr; setLookAndFeel (nullptr); }
 
-// Side by side, leaving out pads that aren't in the kit.
+// Two rows of the computer's keyboard are two octaves of keys, as in a tracker. The host keeps those it takes first.
+bool PsrEditor::keyPressed (const juce::KeyPress& press)
+{
+    static const juce::String lower ("zsxdcvgbhnjm,l.;/"), upper ("q2w3er5t6y7ui9o0p");
+    const auto mods = press.getModifiers();
+    if (mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) return false;
+    const auto key = juce::CharacterFunctions::toLowerCase ((juce::juce_wchar) press.getKeyCode());
+    if (key == '[' || key == ']') { releaseKeys (true); psr.octave = juce::jlimit (-3, 3, psr.octave + (key == ']' ? 1 : -1)); return true; }
+    int at = lower.indexOfChar (key);
+    if (at < 0) { at = upper.indexOfChar (key); if (at < 0) return false; at += 12; }
+    for (auto& t : typed) if (t.key == (int) key) return true;  // repeating
+    const bool drums = psr.instrument->isDrums && ! psr.keyboardMode();
+    const int note = (drums ? 36 : 48) + 12 * psr.octave + at, channel = psr.instrument->isDrums ? 10 : 1;
+    if (note < 0 || note > 127) return true;
+    typed.push_back ({ (int) key, channel, note });
+    psr.keyboard.noteOn (channel, note, 0.9f);
+    return true;
+}
+
+bool PsrEditor::keyStateChanged (bool) { const auto held = typed.size(); releaseKeys (false); return typed.size() != held; }
+
+void PsrEditor::releaseKeys (bool all)
+{
+    for (size_t i = typed.size(); i-- > 0;)
+        if (all || ! juce::KeyPress::isKeyCurrentlyDown (typed[i].key))
+        {
+            psr.keyboard.noteOff (typed[i].channel, typed[i].note, 0.0f);
+            typed.erase (typed.begin() + (std::ptrdiff_t) i);
+        }
+}
+
+// Side by side, leaving out pads that aren't in the kit and groups that have none; each group with its pads after it, in a frame.
+// The pads of a kit scroll once they no longer fit, and All Pads stays at the right.
 void PsrEditor::layoutColumns()
 {
+    shownOrder = psr.shownColumns();
     const int pads = psr.instrument->pads, left = 8 + (key != nullptr ? KeyColumn::width : 0), across = contentWidth - 8 - left;
-    int count = 0, at = 0;
-    for (int i = 0; i < columns.size(); ++i) count += i >= pads || psr.inKit (i);
-    const float width = juce::jmin ((float) across / (float) count, pads > 0 ? 96.0f : (float) across);
-    for (int i = 0; i < columns.size(); ++i)
+    for (auto* c : columns) c->setVisible (false);
+    if (pads == 0)
     {
-        columns[i]->setVisible (i >= pads || psr.inKit (i));
-        if (! columns[i]->isVisible()) continue;
-        const int x = left + juce::roundToInt ((float) at++ * width);
-        columns[i]->setBounds (x, columnsTop, left + juce::roundToInt ((float) at * width) - x, columnsHeight);
+        const float width = (float) across / (float) shownOrder.size();
+        for (size_t at = 0; at < shownOrder.size(); ++at)
+        {
+            const int x = left + juce::roundToInt ((float) at * width);
+            columns[shownOrder[at]]->setVisible (true);
+            columns[shownOrder[at]]->setBounds (x, columnsTop, left + juce::roundToInt ((float) (at + 1) * width) - x, columnsHeight);
+        }
+        return;
     }
+
+    constexpr int gap = 5;                                      // on both sides of a group
+    int gaps = 0;
+    for (const int i : shownOrder) gaps += i > pads ? 2 * gap : 0;
+    const int width = juce::jlimit (80, 96, (across - gaps) / (int) shownOrder.size()), height = columnsHeight - scrollBarHeight;
+    int x = 0, group = -1;
+    strip.frames.clear();
+    for (const int i : shownOrder)
+    {
+        if (i == pads) break;                                   // the last
+        const int in = i > pads ? i - pads - 1 : psr.groupOf (i);
+        if (in != group) { if (group >= 0) x += gap; if (in >= 0) { x += gap; strip.frames.push_back ({ { x, 0, 0, height }, groupColours[in] }); } group = in; }
+        columns[i]->setVisible (true);
+        columns[i]->setBounds (x, 0, width, height);
+        x += width;
+        if (in >= 0) strip.frames.back().first.setRight (x);
+    }
+    if (group >= 0) x += gap;
+    strip.setSize (x, height);
+    strip.repaint();
+    scroller.setBounds (left, columnsTop, juce::jmin (x, across - width), columnsHeight);
+    columns[pads]->setVisible (true);
+    columns[pads]->setBounds (scroller.getRight(), columnsTop, width, height);
+    lastShown = -1;
+}
+
+void PsrEditor::Strip::paint (juce::Graphics& g)
+{
+    for (auto& [area, colour] : frames) { g.setColour (colour.withAlpha (0.22f)); g.fillRoundedRectangle (area.toFloat(), 6.0f); }
+}
+
+void PsrEditor::Strip::paintOverChildren (juce::Graphics& g)
+{
+    for (auto& [area, colour] : frames) { g.setColour (colour); g.drawRoundedRectangle (area.toFloat().reduced (1.0f), 6.0f, 2.0f); }
+}
+
+void PsrEditor::showColumn (int column)
+{
+    if (column == lastShown || juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()) return;      // not under a knob being turned
+    lastShown = column;
+    if (column < 0 || column == psr.instrument->pads || ! columns[column]->isVisible()) return;
+    const auto area = columns[column]->getBounds();
+    const int from = scroller.getViewPositionX(), across = scroller.getViewWidth();
+    if (area.getX() < from) scroller.setViewPosition (area.getX() - 5, 0);
+    else if (area.getRight() > from + across) scroller.setViewPosition (area.getRight() + 5 - across, 0);
 }
 
 void PsrEditor::resized()
@@ -988,47 +1169,82 @@ void PsrEditor::fitWindow()
 
 void PsrEditor::timerCallback()
 {
+    if (! typed.empty()) releaseKeys (false);                   // the focus may have gone elsewhere before a key came up
     patch.setButtonText (psr.patchName() + (psr.patchEdited() ? " (edited)" : ""));
     const bool kit = psr.instrument->pads > 0;
+    if (kit && psr.groupSelected && ! psr.keyboardMode() && psr.padsIn (psr.selectedGroup) == 0) psr.groupSelected = false;
+    if (kit && psr.editedGroup >= 0 && psr.padsIn (psr.editedGroup) == 0) { psr.editedGroup = -1; psr.editing = false; rebuildAdvanced(); }
     if (kit && psr.padsInKit() != shownPads)                    // added, removed, or another kit loaded
     {
         shownPads = psr.padsInKit();
         const int pads = psr.instrument->pads, from = juce::jlimit (0, pads - 1, psr.selected);
         for (int d = 0; d < pads && ! psr.inKit (psr.selected); ++d)
             for (int pad : { from - d, from + d }) if (psr.inKit (pad)) { psr.selected = pad; break; }
-        if (shownPads == 0) psr.editing = psr.editingAll = false;
+        if (shownPads == 0) { psr.editing = psr.editingAll = false; psr.editedGroup = -1; }
         layoutColumns();
         rebuildAdvanced();
         emptyKit.setVisible (shownPads == 0);
         for (juce::Component* c : { (juce::Component*) &soundTitle, (juce::Component*) &previousSound, (juce::Component*) &sound, (juce::Component*) &nextSound, (juce::Component*) &play,
-                                    (juce::Component*) &saveSoundButton, (juce::Component*) &copy, (juce::Component*) &remove }) c->setEnabled (shownPads != 0);
+                                    (juce::Component*) &saveSoundButton, (juce::Component*) &copy, (juce::Component*) &remove, (juce::Component*) &groupButton }) c->setEnabled (shownPads != 0);
         paste.setEnabled (shownPads != 0 && ! clipboard.values.empty());
         add.setEnabled (shownPads != (1 << pads) - 1);
     }
-    if (kit && psr.keyboardMode() != shownKeys) rebuildAdvanced();
+    if (kit && psr.shownColumns() != shownOrder) layoutColumns();
+    if (kit && psr.keyboardMode() && ! shownKeys) psr.groupSelected = true;             // also when a kit brings it
+    if (kit && (psr.keyboardMode() != shownKeys || (shownKeys && psr.keyboardPlays() != shownPlays))) rebuildAdvanced();
     if (psr.editing && panelsNow() != shownPanels) rebuildAdvanced();
     for (int i = 0; i < columns.size(); ++i)
-        static_cast<Column*> (columns[i])->refresh ((i == psr.selected && kit) || (i == psr.editedColumn() && psr.editing), i == psr.editedColumn() && psr.editing);
+        static_cast<Column*> (columns[i])->refresh (kit && (groupBar() ? (i == psr.instrument->pads + 1 + barGroup()) || (barGroup() < 0 && i == psr.instrument->pads) : i == psr.selected) || (i == psr.editedColumn() && psr.editing), i == psr.editedColumn() && psr.editing);
     if (psr.editing && lfosNow() != shownLfos) rebuildAdvanced();
     if (! kit) return;
+    const bool grouped = groupBar();
+    const int group = barGroup();
+    showColumn (! grouped ? psr.selected : group >= 0 ? psr.instrument->pads + 1 + group : -1);
+    groupButton.setVisible (! grouped);
+    saveSoundButton.setButtonText (grouped ? "Save Group..." : "Save Sound...");
+    copy.setButtonText (grouped ? "Rename" : "Copy");
+    paste.setButtonText (grouped ? "Ungroup" : "Paste");
+    previousSound.setTitle (grouped ? "Previous group" : "Previous sound");
+    nextSound.setTitle (grouped ? "Next group" : "Next sound");
+    sound.setTooltip (! grouped ? "Choose a sound for this pad. Its note, choke group and pan stay as they are" : psr.keyboardMode() ? "Choose what the keyboard plays: the whole kit or one group" : "Choose a group");
+    saveSoundButton.setTooltip (grouped ? "Save the group with its pads, to add to any kit" : "Save this pad's sound on its own, to use on any pad in any kit");
+    copy.setTooltip (grouped ? "Name the group. Double-clicking its title does the same" : "Copy this pad's sound");
+    paste.setTooltip (grouped ? "Make its pads separate again" : "Replace this pad's sound with the copied one");
+    saveSoundButton.setEnabled (shownPads != 0 && (! grouped || group >= 0));
+    copy.setEnabled (shownPads != 0 && (! grouped || group >= 0));
+    paste.setEnabled (shownPads != 0 && (grouped ? group >= 0 : ! clipboard.values.empty()));
+    remove.setEnabled (shownPads != 0 && ! grouped);
     if (shownPads == 0) { soundTitle.setText ("Empty kit", juce::dontSendNotification); sound.setButtonText ({}); return; }
+    if (grouped)
+    {
+        soundTitle.setText (psr.keyboardMode() ? "Keys play" : "Group", juce::dontSendNotification);
+        sound.setButtonText (group < 0 ? juce::String ("Whole Kit") : psr.groupName (group));
+        return;
+    }
+    groupButton.setButtonText (psr.groupOf (psr.selected) < 0 ? "Group..." : "In " + psr.groupName (psr.groupOf (psr.selected)));
     soundTitle.setText ("Pad " + juce::String (psr.selected + 1) + " sound", juce::dontSendNotification);
     sound.setButtonText (psr.soundName (psr.selected) + (psr.soundEdited (psr.selected) ? " (edited)" : ""));
 }
 
 void PsrEditor::select (int column)
 {
-    if (column == psr.selected) return;
+    const int pads = psr.instrument->pads;
+    if (pads > 0 && column >= pads) { if (column > pads || psr.keyboardMode()) selectGroup (column - pads - 1); return; }
+    if (column == psr.selected && ! psr.groupSelected) return;
+    psr.groupSelected = false;
     psr.selected = column;
-    if (psr.editing && ! psr.editingAll) rebuildAdvanced();      // All Pads stays open while pads are played and tuned
+    if (psr.editing && ! psr.editingAll && psr.editedGroup < 0) rebuildAdvanced();      // All Pads or a group stays open while pads are played and tuned
     timerCallback();
 }
 
 void PsrEditor::toggleEdit (int column)
 {
+    const int pads = psr.instrument->pads;
     psr.editing = ! (psr.editing && psr.editedColumn() == column);
-    psr.editingAll = psr.editing && psr.instrument->pads > 0 && column >= psr.instrument->pads;
-    if (psr.instrument->pads == 0 || column < psr.instrument->pads) psr.selected = column;
+    psr.editingAll = psr.editing && pads > 0 && column == pads;
+    psr.editedGroup = psr.editing && pads > 0 && column > pads ? column - pads - 1 : -1;
+    if (pads == 0 || column < pads) { psr.selected = column; psr.groupSelected = false; }
+    else if (column > pads) selectGroup (column - pads - 1);
     rebuildAdvanced();
     timerCallback();
 }
@@ -1109,7 +1325,8 @@ void PsrEditor::rebuildAdvanced()
     if (instrument.keyPanel) { keys.setVisible (shownKeys); keyboardMode.setToggleState (shownKeys, juce::dontSendNotification); }
     if (shownKeys)
     {
-        auto* panel = panels.add (new Panel (psr, *instrument.keyPanel));
+        shownPlays = psr.keyboardPlays();
+        auto* panel = panels.add (new Panel (psr, shownPlays < 0 ? *instrument.keyPanel : instrument.groupKeyPanels[(size_t) shownPlays]));
         content.addAndMakeVisible (panel);
         panel->setBounds (8, y, keyPanelWidth, rowHeight);
         keys.setBounds (8 + keyPanelWidth + 4, y + 3, contentWidth - 20 - keyPanelWidth, rowHeight - 6);
@@ -1127,18 +1344,28 @@ void PsrEditor::addSoundBar()
     soundTitle.setColour (juce::Label::textColourId, inkColour);
     soundTitle.setBounds (bar.removeFromLeft (110));
     previousSound.setBounds (bar.removeFromLeft (34).reduced (2, 0));
-    sound.setBounds (bar.removeFromLeft (300).reduced (2, 0));
+    sound.setBounds (bar.removeFromLeft (210).reduced (2, 0));
     nextSound.setBounds (bar.removeFromLeft (34).reduced (2, 0));
-    bar.removeFromLeft (10);
+    groupButton.setBounds (bar.removeFromLeft (100).reduced (2, 0));
+    groupButton.setTooltip ("Put this pad in a group: pads played, tuned and processed as one");
+    groupButton.onClick = [this] { showGroupMenu(); };
     play.setBounds (bar.removeFromLeft (70).reduced (2, 0));
     saveSoundButton.setBounds (bar.removeFromLeft (120).reduced (2, 0));
     copy.setBounds (bar.removeFromLeft (70).reduced (2, 0));
     paste.setBounds (bar.removeFromLeft (70).reduced (2, 0));
     keyboardMode.setBounds (bar.withTrimmedRight (240).withSizeKeepingCentre (124, bar.getHeight()).reduced (2, 0));
     keyboardMode.setTitle ("Keyboard Mode");
-    keyboardMode.setTooltip ("Play the whole kit as one instrument: every pad sounds on every key, higher or lower. Off: each pad has its own note");
+    keyboardMode.setTooltip ("Play the whole kit, or one group, as an instrument: it sounds on every key, higher or lower. Off: each pad and group has its own note");
     keyboardMode.setColour (juce::TextButton::buttonOnColourId, psr.instrument->accent);
-    keyboardMode.onClick = [this] { psr.setKeyboardMode (! psr.keyboardMode()); timerCallback(); };
+    keyboardMode.onClick = [this]
+    {
+        const int group = psr.groupSelected ? psr.selectedGroup : -1;
+        psr.setKeyboardMode (! psr.keyboardMode());
+        if (psr.keyboardMode() && group >= 0) psr.setKeyboardPlays (group);                 // the one that was selected
+        psr.groupSelected = psr.keyboardMode() || psr.keyboardPlays() >= 0;                  // the group selector takes the pad's place
+        if (! psr.keyboardMode() && psr.keyboardPlays() >= 0) psr.selectedGroup = psr.keyboardPlays();
+        timerCallback();
+    };
     previousSound.setTitle ("Previous sound");
     nextSound.setTitle ("Next sound");
     play.setTriggeredOnMouseDown (true);
@@ -1155,21 +1382,17 @@ void PsrEditor::addSoundBar()
     emptyKit.setInterceptsMouseClicks (false, false);
     emptyKit.setBounds (0, columnsTop, contentWidth, columnsHeight);
     content.addChildComponent (emptyKit);
-    sound.setTooltip ("Choose a sound for this pad. Its note, choke group and pan stay as they are");
-    saveSoundButton.setTooltip ("Save this pad's sound on its own, to use on any pad in any kit");
-    copy.setTooltip ("Copy this pad's sound");
-    paste.setTooltip ("Replace this pad's sound with the copied one");
     paste.setEnabled (false);
 
     sound.onClick = [this] { showSoundMenu(); };
-    previousSound.onClick = [this] { stepSound (-1); };
-    nextSound.onClick = [this] { stepSound (1); };
-    play.onClick = [this] { psr.playPad (psr.selected); };
-    saveSoundButton.onClick = [this] { saveSound(); };
-    copy.onClick = [this] { clipboard = psr.soundOn (psr.selected); paste.setEnabled (true); };
-    paste.onClick = [this] { psr.loadSound (psr.selected, clipboard); psr.playPad (psr.selected); timerCallback(); };
+    previousSound.onClick = [this] { if (groupBar()) stepGroup (-1); else stepSound (-1); };
+    nextSound.onClick = [this] { if (groupBar()) stepGroup (1); else stepSound (1); };
+    play.onClick = [this] { if (! groupBar()) psr.playPad (psr.selected); else psr.playGroup (barGroup()); };
+    saveSoundButton.onClick = [this] { if (groupBar()) saveGroup (barGroup()); else saveSound(); };
+    copy.onClick = [this] { if (groupBar()) { renameGroup (barGroup()); return; } clipboard = psr.soundOn (psr.selected); paste.setEnabled (true); };
+    paste.onClick = [this] { if (groupBar()) { psr.ungroup (barGroup()); timerCallback(); return; } psr.loadSound (psr.selected, clipboard); psr.playPad (psr.selected); timerCallback(); };
     content.addAndMakeVisible (soundTitle);
-    for (auto* b : { &previousSound, &sound, &nextSound, &play, &saveSoundButton, &copy, &paste, &keyboardMode, &add, &remove }) content.addAndMakeVisible (b);
+    for (auto* b : { &previousSound, &sound, &nextSound, &play, &saveSoundButton, &copy, &paste, &groupButton, &keyboardMode, &add, &remove }) content.addAndMakeVisible (b);
 }
 
 juce::Array<juce::File> PsrEditor::userPatches() const
@@ -1186,9 +1409,76 @@ juce::Array<juce::File> PsrEditor::userSounds() const
     return files;
 }
 
+// ---- Groups of pads ---------------------------------------------------------------------------
+bool PsrEditor::groupBar() const { return psr.instrument->groups > 0 && psr.groupSelected; }
+int PsrEditor::barGroup() const { return psr.keyboardMode() ? psr.keyboardPlays() : psr.selectedGroup; }
+
+void PsrEditor::selectGroup (int group)
+{
+    psr.groupSelected = true;
+    if (group >= 0) psr.selectedGroup = group;
+    if (psr.keyboardMode() && psr.keyboardPlays() != group) psr.setKeyboardPlays (group);
+    timerCallback();
+}
+
+void PsrEditor::stepGroup (int delta)
+{
+    std::vector<int> there;
+    if (psr.keyboardMode()) there.push_back (-1);
+    for (int g = 0; g < psr.instrument->groups; ++g) if (psr.padsIn (g) != 0) there.push_back (g);
+    if (there.empty()) return;
+    const int count = (int) there.size(), at = (int) (std::find (there.begin(), there.end(), barGroup()) - there.begin());
+    selectGroup (there[(size_t) ((at + delta + count) % count)]);
+}
+
+void PsrEditor::showGroupMenu()
+{
+    juce::PopupMenu menu;
+    const int pad = psr.selected, current = psr.groupOf (pad);
+    menu.addItem ("No group", true, current < 0, [this, pad] { psr.setGroup (pad, -1); timerCallback(); });
+    for (int g = 0; g < psr.instrument->groups; ++g)
+        if (psr.padsIn (g) != 0) menu.addItem (psr.groupName (g), true, current == g, [this, pad, g] { psr.setGroup (pad, g); timerCallback(); });
+    menu.addSeparator();
+    const int next = psr.freeGroup();
+    menu.addItem ("New group", next >= 0, false, [this, pad, next] { psr.setGroup (pad, next); timerCallback(); });
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (groupButton).withDeletionCheck (*this));
+}
+
+void PsrEditor::renameGroup (int group)
+{
+    if (group < 0) return;
+    nameBox = std::make_unique<juce::AlertWindow> ("Name this group", juce::String(), juce::MessageBoxIconType::NoIcon, this);
+    nameBox->addTextEditor ("name", psr.groupName (group));
+    nameBox->addButton ("Rename", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    nameBox->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    nameBox->enterModalState (true, juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<PsrEditor> (this), group] (int result)
+    {
+        if (safe == nullptr || safe->nameBox == nullptr) return;
+        if (result == 1) safe->psr.setGroupName (group, safe->nameBox->getTextEditorContents ("name"));
+        safe->nameBox = nullptr;
+        safe->timerCallback();
+    }), false);
+}
+
+void PsrEditor::saveGroup (int group)
+{
+    if (group < 0) return;
+    askWhereToSave ("Save group", psr.groupFolder().getChildFile (juce::File::createLegalFileName (psr.groupName (group))), PsrProcessor::groupExtension,
+                    [this, group] (const juce::File& file) { return psr.saveGroup (group, file); });
+}
+
 void PsrEditor::showSoundMenu()
 {
     juce::PopupMenu menu;
+    if (groupBar())
+    {
+        if (psr.keyboardMode()) menu.addItem ("Whole Kit", true, barGroup() < 0, [this] { selectGroup (-1); });
+        for (int g = 0; g < psr.instrument->groups; ++g)
+            if (psr.padsIn (g) != 0) menu.addItem (psr.groupName (g), true, barGroup() == g, [this, g] { selectGroup (g); });
+        if (menu.getNumItems() < 2 && psr.keyboardMode()) menu.addItem ("To make a group, select a pad and use Group...", false, false, [] {});
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (sound).withDeletionCheck (*this));
+        return;
+    }
     listSounds (menu, psr.soundName (psr.selected), [this] (const Sound& s) { psr.loadSound (psr.selected, s); psr.playPad (psr.selected); timerCallback(); });
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (sound).withDeletionCheck (*this));
 }
@@ -1196,9 +1486,22 @@ void PsrEditor::showSoundMenu()
 void PsrEditor::showAddMenu()
 {
     juce::PopupMenu menu;
-    const auto added = [this] (int pad) { if (pad < 0) return; psr.selected = pad; psr.playPad (pad); timerCallback(); };
+    const auto added = [this] (int pad) { if (pad < 0) return; psr.selected = pad; psr.groupSelected = false; psr.playPad (pad); timerCallback(); };
     if (const int pad = psr.removedPad(); pad >= 0)
         menu.addItem ("Put back " + psr.soundName (pad), [this, added] { added (psr.restorePad()); });
+    juce::PopupMenu groups;
+    auto files = psr.groupFolder().findChildFiles (juce::File::findFiles, false, juce::String ("*") + PsrProcessor::groupExtension);
+    files.sort();
+    for (auto& file : files)
+        groups.addItem (file.getFileNameWithoutExtension(), [this, file]
+        {
+            int group = -1;
+            if (const auto problem = psr.loadGroup (file, group); problem.isNotEmpty())
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Group not added", problem);
+            else { selectGroup (group); psr.playGroup (group); }
+        });
+    if (files.isEmpty()) groups.addItem ("None yet: use Save Group", false, false, [] {});
+    menu.addSubMenu ("My groups", groups);
     listSounds (menu, {}, [this, added] (const Sound& s) { added (psr.addPad (s)); });
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (add).withDeletionCheck (*this));
 }

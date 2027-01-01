@@ -44,8 +44,11 @@ static juce::AudioProcessorValueTreeState::ParameterLayout createLayout (const I
             groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> (block.name.toLowerCase() + juce::String (pad + 1), name + " " + block.name, " | "));
         }
     }
+    const size_t sections = groups.size();
+    for (auto& [name, from] : instrument.sections) groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> (name.toLowerCase().removeCharacters (" "), name, " | "));
     const auto groupOf = [&] (int index)                        // or groups.size() for none
     {
+        for (size_t s = instrument.sections.size(); s-- > 0;) if (index >= instrument.sections[s].second) return sections + s;
         if (index < instrument.pads * instrument.padStride) return (size_t) (index / instrument.padStride);
         int from = 0;
         size_t group = groups.size();
@@ -134,7 +137,7 @@ void PsrProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuf
     keyboard.processNextMidiBuffer (midi, 0, total, true);
     pullParameters();
     if (const int pads = pressed.exchange (0); pads != 0)
-        for (int pad = 0; pad < instrument->pads; ++pad) if ((pads >> pad) & 1) instrument->play (pad, 0.9f);
+        for (int pad = 0; pad <= instrument->pads + instrument->groups; ++pad) if ((pads >> pad) & 1) instrument->play (pad, 0.9f);
 
     auto* left = buffer.getWritePointer (0);
     auto* right = buffer.getWritePointer (1);
@@ -185,6 +188,7 @@ void PsrProcessor::loadPatch (const Patch& patch)
     for (size_t i = 0; i < values.size(); ++i) setValue (i, patch.values[i]);
     reference = soundReference = currentValues();
     for (int pad = 0; pad < instrument->pads; ++pad) nameSound (pad, pad < patch.sounds.size() ? patch.sounds[pad] : juce::String ("Init"));
+    for (int g = 0; g < instrument->groups; ++g) setGroupName (g, g < patch.groups.size() ? patch.groups[g] : juce::String());
     state.state.setProperty ("patch", patch.name, nullptr);
     removed = -1;
 }
@@ -226,6 +230,7 @@ bool PsrProcessor::savePatch (const juce::File& file)
         e->setAttribute ("value", (double) values[i]->load());
     }
     for (int pad = 0; pad < instrument->pads; ++pad) xml.createNewChildElement ("PAD")->setAttribute ("sound", soundName (pad));
+    for (int g = 0; g < instrument->groups; ++g) xml.createNewChildElement ("GROUP")->setAttribute ("name", groupName (g));
     if (file.getParentDirectory().createDirectory().failed() || ! xml.writeTo (file)) return false;
     reference = currentValues();
     state.state.setProperty ("patch", file.getFileNameWithoutExtension(), nullptr);
@@ -241,6 +246,7 @@ bool PsrProcessor::loadPatch (const juce::File& file)
     std::vector<bool> given (values.size());
     for (auto& d : instrument->params) patch.values.push_back (d.initial);      // parameters added since it was saved
     for (auto* e : xml->getChildWithTagNameIterator ("PAD")) patch.sounds.add (e->getStringAttribute ("sound"));
+    for (auto* e : xml->getChildWithTagNameIterator ("GROUP")) patch.groups.add (e->getStringAttribute ("name"));
     for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
         if (const int i = instrument->indexOf (e->getStringAttribute ("id")); i >= 0)
         {
@@ -289,17 +295,22 @@ void PsrProcessor::loadSound (int pad, const Sound& sound)
     nameSound (pad, sound.name);
 }
 
+void PsrProcessor::writeSound (juce::XmlElement& xml, int pad) const
+{
+    for (int i = 0; i < instrument->soundLength(); ++i)
+    {
+        auto* e = xml.createNewChildElement ("PARAM");
+        e->setAttribute ("id", instrument->params[instrument->soundParam (0, i)].id.substring (Instrument::padPrefix (0).length()));
+        e->setAttribute ("value", (double) values[instrument->soundParam (pad, i)]->load());
+    }
+}
+
 bool PsrProcessor::saveSound (int pad, const juce::File& file)
 {
     juce::XmlElement xml ("PSRSOUND");
     xml.setAttribute ("instrument", instrument->name);
     const auto sound = soundOn (pad);
-    for (int i = 0; i < instrument->soundLength(); ++i)
-    {
-        auto* e = xml.createNewChildElement ("PARAM");
-        e->setAttribute ("id", instrument->params[instrument->soundParam (0, i)].id.substring (Instrument::padPrefix (0).length()));
-        e->setAttribute ("value", (double) sound.values[(size_t) i]);
-    }
+    writeSound (xml, pad);
     if (file.getParentDirectory().createDirectory().failed() || ! xml.writeTo (file)) return false;
     for (int i = 0; i < instrument->soundLength(); ++i) soundReference[instrument->soundParam (pad, i)] = sound.values[(size_t) i];
     nameSound (pad, file.getFileNameWithoutExtension());
@@ -311,7 +322,14 @@ std::optional<Sound> PsrProcessor::readSound (const juce::File& file) const
     const auto xml = juce::parseXML (file);
     if (xml == nullptr || ! xml->hasTagName ("PSRSOUND") || xml->getStringAttribute ("instrument") != instrument->name) return {};
 
-    Sound sound { {}, file.getFileNameWithoutExtension(), {} };
+    auto sound = soundFrom (*xml);
+    sound.name = file.getFileNameWithoutExtension();
+    return sound;
+}
+
+Sound PsrProcessor::soundFrom (const juce::XmlElement& xml) const
+{
+    Sound sound;
     std::map<juce::String, int> places;
     std::set<int> given;
     for (int i = 0; i < instrument->soundLength(); ++i)
@@ -320,7 +338,7 @@ std::optional<Sound> PsrProcessor::readSound (const juce::File& file) const
         sound.values.push_back (d.initial);
         places[d.id.substring (Instrument::padPrefix (0).length())] = i;
     }
-    for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+    for (auto* e : xml.getChildWithTagNameIterator ("PARAM"))
         if (const auto place = places.find (e->getStringAttribute ("id")); place != places.end())
         {
             const auto& d = instrument->params[instrument->soundParam (0, place->second)];
@@ -373,6 +391,7 @@ int PsrProcessor::addPad (const Sound& sound)
     setPad (pad, "note", (float) note);
     setPad (pad, "choke", note == 42 || note == 44 || note == 46 ? 1.0f : 0.0f);        // closed hats stop open ones
     setPad (pad, "pan", 0.0f);
+    setPad (pad, "group", 0.0f);
     setPad (pad, Instrument::inKit, 1.0f);
     if (pad == removed) removed = -1;
     return pad;
@@ -380,7 +399,9 @@ int PsrProcessor::addPad (const Sound& sound)
 
 void PsrProcessor::removePad (int pad)
 {
+    const int group = groupOf (pad);
     setPad (pad, Instrument::inKit, 0.0f);
+    if (group >= 0 && padsIn (group) == 0 && keyboardPlays() == group) setKeyboardPlays (-1);
     removed = pad;
 }
 
@@ -390,6 +411,129 @@ int PsrProcessor::restorePad()
     if (pad >= 0) setPad (pad, Instrument::inKit, 1.0f);
     removed = -1;
     return pad;
+}
+
+// ---- Groups of pads ---------------------------------------------------------------------------
+int PsrProcessor::padsIn (int group) const
+{
+    int mask = 0;
+    for (int pad = 0; pad < instrument->pads; ++pad) if (inKit (pad) && groupOf (pad) == group) mask |= 1 << pad;
+    return mask;
+}
+
+int PsrProcessor::freeGroup() const
+{
+    for (int g = 0; g < instrument->groups; ++g) if (padsIn (g) == 0) return g;
+    return -1;
+}
+
+void PsrProcessor::setGroup (int pad, int group)
+{
+    const int before = groupOf (pad);
+    if (before == group) return;
+    if (group >= 0 && padsIn (group) == 0)                      // a new one starts plain, on this pad's note
+    {
+        const auto pre = Instrument::groupPrefix (group);
+        for (size_t i = 0; i < values.size(); ++i) if (const auto& d = instrument->params[i]; d.id.startsWith (pre)) setValue (i, d.initial);
+        setValue ((size_t) instrument->indexOf (pre + "note"), padValue (pad, "note"));
+        setGroupName (group, {});
+        foldedGroups &= ~(1 << group);
+    }
+    setPad (pad, "group", (float) group + 1.0f);
+    if (before >= 0 && padsIn (before) == 0 && keyboardPlays() == before) setKeyboardPlays (-1);
+}
+
+void PsrProcessor::ungroup (int group) { const int mask = padsIn (group); for (int pad = 0; pad < instrument->pads; ++pad) if ((mask >> pad) & 1) setGroup (pad, -1); }
+
+static juce::Identifier groupProperty (int group) { return "group" + juce::String (group + 1); }
+juce::String PsrProcessor::groupName (int group) const
+{
+    const auto name = state.state.getProperty (groupProperty (group)).toString();
+    return name.isNotEmpty() ? name : "Group " + juce::String::charToString ((juce::juce_wchar) ('A' + group));
+}
+void PsrProcessor::setGroupName (int group, const juce::String& name) { state.state.setProperty (groupProperty (group), name.trim().substring (0, 40), nullptr); }
+
+bool PsrProcessor::saveGroup (int group, const juce::File& file)
+{
+    juce::XmlElement xml ("PSRGROUP");
+    xml.setAttribute ("instrument", instrument->name);
+    const auto pre = Instrument::groupPrefix (group);
+    for (size_t i = 0; i < values.size(); ++i)
+        if (const auto& id = instrument->params[i].id; id.startsWith (pre))
+        {
+            auto* e = xml.createNewChildElement ("PARAM");
+            e->setAttribute ("id", id.substring (pre.length()));
+            e->setAttribute ("value", (double) values[i]->load());
+        }
+    for (int pad = 0, mask = padsIn (group); pad < instrument->pads; ++pad)
+        if ((mask >> pad) & 1)
+        {
+            auto* e = xml.createNewChildElement ("PAD");
+            e->setAttribute ("sound", soundName (pad));
+            e->setAttribute ("pan", (double) padValue (pad, "pan"));
+            e->setAttribute ("note", (double) padValue (pad, "note"));
+            writeSound (*e, pad);
+        }
+    if (file.getParentDirectory().createDirectory().failed() || ! xml.writeTo (file)) return false;
+    setGroupName (group, file.getFileNameWithoutExtension());
+    return true;
+}
+
+juce::String PsrProcessor::loadGroup (const juce::File& file, int& group)
+{
+    const auto xml = juce::parseXML (file);
+    if (xml == nullptr || ! xml->hasTagName ("PSRGROUP") || xml->getStringAttribute ("instrument") != instrument->name) return "This isn't a Drum Designer group.";
+    juce::Array<int> room;
+    for (int pad = 0; pad < instrument->pads; ++pad) if (! inKit (pad)) room.add (pad);
+    int needed = 0;
+    for (auto* e : xml->getChildWithTagNameIterator ("PAD")) { juce::ignoreUnused (e); ++needed; }
+    const int to = freeGroup();
+    if (needed == 0) return "The group has no pads in it.";
+    if (to < 0) return "All four groups are in use. Ungroup one first.";
+    if (needed > room.size()) return "The group needs " + juce::String (needed) + " free pads, and there " + (room.size() == 1 ? "is 1." : "are " + juce::String (room.size()) + ".");
+
+    int next = 0;
+    for (auto* e : xml->getChildWithTagNameIterator ("PAD"))
+    {
+        const int pad = room[next++];
+        auto sound = soundFrom (*e);
+        sound.name = e->getStringAttribute ("sound", "Init");
+        loadSound (pad, sound);
+        setPad (pad, "pan", juce::jlimit (-1.0f, 1.0f, (float) e->getDoubleAttribute ("pan")));
+        setPad (pad, "note", juce::jlimit (0.0f, 127.0f, (float) e->getDoubleAttribute ("note", 60)));
+        setPad (pad, "choke", 0.0f);
+        setGroup (pad, to);
+        setPad (pad, Instrument::inKit, 1.0f);
+        if (pad == removed) removed = -1;
+    }
+    const auto pre = Instrument::groupPrefix (to);
+    for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+        if (const int i = instrument->indexOf (pre + e->getStringAttribute ("id")); i >= 0)
+        {
+            const auto& d = instrument->params[(size_t) i];
+            const float v = (float) e->getDoubleAttribute ("value");
+            if (std::isfinite (v)) setValue ((size_t) i, juce::jlimit (d.min, d.max, v));
+        }
+    setGroupName (to, file.getFileNameWithoutExtension());
+    group = to;
+    return {};
+}
+
+std::vector<int> PsrProcessor::shownColumns() const
+{
+    std::vector<int> order;
+    const int pads = instrument->pads, count = (int) instrument->columns.size();
+    if (pads == 0) { for (int i = 0; i < count; ++i) order.push_back (i); return order; }
+    for (int pad = 0; pad < pads; ++pad) if (inKit (pad) && groupOf (pad) < 0) order.push_back (pad);
+    for (int g = 0; g < instrument->groups; ++g)
+    {
+        const int mask = padsIn (g);
+        if (mask == 0) continue;
+        order.push_back (pads + 1 + g);
+        if (((foldedGroups >> g) & 1) == 0) for (int pad = 0; pad < pads; ++pad) if ((mask >> pad) & 1) order.push_back (pad);
+    }
+    order.push_back (pads);
+    return order;
 }
 
 float PsrProcessor::padValue (int pad, const char* id) const { return values[(size_t) instrument->indexOf (Instrument::padPrefix (pad) + id)]->load(); }

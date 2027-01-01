@@ -58,6 +58,7 @@ if(PSR_BUILD_PLUGIN)
             FORMATS AU VST3 Standalone
             IS_SYNTH TRUE
             NEEDS_MIDI_INPUT TRUE
+            EDITOR_WANTS_KEYBOARD_FOCUS TRUE     # typed notes play while the window has the focus
             COPY_PLUGIN_AFTER_BUILD ${PSR_INSTALL_PLUGIN}
             VST3_CATEGORIES Instrument Synth
             AU_MAIN_TYPE kAudioUnitType_MusicDevice)

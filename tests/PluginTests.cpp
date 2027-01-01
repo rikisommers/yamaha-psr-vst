@@ -497,8 +497,8 @@ static void test (InstrumentId id, const juce::File& output)
         for (auto& row : column.advanced) for (auto& panel : row) shown.addArray (panel.ids);
     }
     if (instrument.keyPanel) shown.addArray (instrument.keyPanel->ids);
-    int switches = 0;                                           // "in the kit" is set by Add and Remove instead
-    for (auto& d : instrument.params) if (d.id == "keyMode" || (instrument.pads > 0 && d.id.endsWith ("_on")) || (d.id.contains ("lfo") && d.id.endsWith ("On"))) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
+    int switches = 0;                                           // "in the kit" is set by Add and Remove instead, groups by the bar below the columns
+    for (auto& d : instrument.params) if (d.id == "keyMode" || d.id == "keyGroup" || d.id.endsWith ("_group") || (instrument.pads > 0 && d.id.endsWith ("_on")) || (d.id.contains ("lfo") && d.id.endsWith ("On"))) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
     check (complete && shown.size() + switches == (int) instrument.params.size(), "every parameter is on the panel once");
 
     {
@@ -837,6 +837,17 @@ static void test (InstrumentId id, const juce::File& output)
             p.selected = 0;
             view.reset (p.createEditor());
         }
+        {
+            const std::function<juce::Button* (juce::Component&, const juce::String&)> titled = [&] (juce::Component& c, const juce::String& title) -> juce::Button*
+            {
+                if (auto* b = dynamic_cast<juce::Button*> (&c); b != nullptr && b->getTitle() == title) return b;
+                for (auto* child : c.getChildren()) if (auto* b = titled (*child, title)) return b;
+                return nullptr;
+            };
+            titled (*view, "Remove PAD 2")->onClick();
+            check (p.padsInKit() == 5 && p.selected == 0 && p.restorePad() == 1 && p.padsInKit() == 7, "a pad's bin removes that pad and leaves the selected one alone");
+            view.reset (p.createEditor());
+        }
         button (*view, "Remove")->onClick();
         check (p.padsInKit() == 6 && p.inKit (p.selected), "Remove takes out the selected instrument and selects another");
         button (*view, "Remove")->onClick(); button (*view, "Remove")->onClick();
@@ -856,6 +867,92 @@ static void test (InstrumentId id, const juce::File& output)
             juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
             check (asked && p.padsInKit() == (answer ? 0 : 1), answer ? "and does so when told to" : "asks before dropping unsaved changes, and keeps them on Cancel");
         }
+    }
+
+    // Groups: pads played, tuned and processed as one.
+    if (instrument.groups > 0)
+    {
+        const auto named = [&] (const char* name) -> const Sound& { return *std::find_if (instrument.sounds.begin(), instrument.sounds.end(), [&] (auto& s) { return s.name == name; }); };
+        // What one note sounds like in a fresh copy of the kit, so that nothing rings on or runs free.
+        const auto hear = [&] (int note, int blocks = 30)
+        {
+            juce::MemoryBlock now;
+            p.getStateInformation (now);
+            PsrProcessor fresh (id);
+            fresh.setStateInformation (now.getData(), (int) now.getSize());
+            fresh.prepareToPlay (48000, 512);
+            std::vector<float> sound;
+            juce::AudioBuffer<float> block (2, 512);
+            juce::MidiBuffer midi;
+            midi.addEvent (juce::MidiMessage::noteOn (10, note, 0.9f), 0);
+            for (int i = 0; i < blocks; ++i) { fresh.processBlock (block, midi); midi.clear(); sound.insert (sound.end(), block.getReadPointer (0), block.getReadPointer (0) + 512); }
+            return sound;
+        };
+        const auto peak = [] (const std::vector<float>& x) { float top = 0; for (float v : x) top = juce::jmax (top, std::abs (v)); return top; };
+        const auto crossings = [] (const std::vector<float>& x) { int n = 0; for (size_t i = 4801; i < x.size(); ++i) n += x[i - 1] < 0 && x[i] >= 0; return n; };
+        p.newKit();
+        set ("kitRepeat", 0);
+        const int kick = p.addPad (named ("Toy Kick")), clap = p.addPad (named ("Hand Clap")), second = p.addPad (named ("Toy Clap")), boom = p.addPad (named ("FM Boom"));
+        const auto note = [&] (int pad) { return juce::roundToInt (p.padValue (pad, "note")); };
+        const auto kickBefore = hear (note (kick)), clapBefore = hear (note (clap));
+        const int own = note (second);
+        p.setGroup (clap, 0); p.setGroup (second, 0);
+        const auto together = hear (note (clap));
+        check (juce::roundToInt (p.state.getRawParameterValue ("g1_note")->load()) == note (clap) && p.padsIn (0) == ((1 << clap) | (1 << second)) && peak (together) > 0.05f && together != clapBefore
+               && (own == note (clap) || peak (hear (own)) == 0.0f), "grouped pads play together on the group's note, and no longer on their own");
+        set ("g1_tune", 12);
+        const auto tuned = hear (note (clap));
+        set ("g1_tune", 0); set ("g1_overflow", 1); set ("g1_drive", 30);
+        const auto driven = hear (note (clap));
+        check (tuned != together && driven != together && hear (note (kick)) == kickBefore, "a group's Tune and effects change the group and leave the other pads alone");
+        set ("g1_drive", 0); set ("g1_overflow", 0); set ("g1_level", -48);
+        check (peak (hear (note (clap))) < peak (together) * 0.05f, "a group's Level sets its loudness");
+        set ("g1_level", 0);
+
+        // One group on the keys.
+        p.setGroup (boom, 1);
+        set ("g2_note", 60); set ("p4_sweep", 0);
+        p.setKeyboardMode (true); p.setKeyboardPlays (1);
+        const int low = crossings (hear (60)), high = crossings (hear (72));
+        check (low > 5 && std::abs (high - 2 * low) <= 2 && peak (hear (note (kick))) > 0.001f, "Keyboard Mode plays one group in tune: " + juce::String (low) + " and " + juce::String (high) + " cycles an octave apart");
+        p.removePad (boom);
+        check (p.keyboardPlays() == -1, "when its last pad goes, the keyboard is back to the whole kit");
+        p.restorePad(); p.setKeyboardPlays (0);
+        const auto clapOnly = hear (60);
+        p.setKeyboardPlays (1);
+        check (clapOnly != hear (60) && peak (clapOnly) > 0.01f, "and the chosen group is the one that plays");
+        p.setKeyboardMode (false); p.setKeyboardPlays (-1);
+        set ("g2_across", 1); set ("g2_low", 60); set ("g2_high", 84);
+        const int from = crossings (hear (60)), to = crossings (hear (72));
+        check (from > 5 && std::abs (to - 2 * from) <= 2 && hear (note (kick)) == kickBefore && p.state.getRawParameterValue ("kitRepeat")->load() < 0.5f, "Across Keys plays a group at the key's pitch, beside the drums");
+
+        // Repeat Kit: the drums from any octave, where no group is in the way.
+        set ("kitRepeat", 1);
+        const bool repeats = hear (note (kick) - 12 * 2) == kickBefore;
+        set ("kitRepeat", 0);
+        check (repeats && peak (hear (note (kick) - 12 * 2)) == 0.0f, "Repeat Kit plays the kit from other octaves, and can be turned off");
+        set ("kitRepeat", 1);
+
+        // Names, and groups as files.
+        p.setGroupName (0, "Big Clap");
+        set ("g1_drive", 12);
+        const juce::TemporaryFile kitFile (PsrProcessor::patchExtension), groupFile (PsrProcessor::groupExtension);
+        PsrProcessor a (id), b (id), c (id);
+        juce::MemoryBlock memory;
+        p.getStateInformation (memory);
+        b.setStateInformation (memory.getData(), (int) memory.getSize());
+        check (p.savePatch (kitFile.getFile()) && a.loadPatch (kitFile.getFile()) && a.groupName (0) == "Big Clap" && a.groupName (1) == "Group B" && a.padsIn (0) == p.padsIn (0) && b.groupName (0) == "Big Clap", "groups and their names are saved with the kit and with the song");
+        int group = -1;
+        c.newKit();
+        c.addPad (named ("Toy Kick"));
+        const auto problem = p.saveGroup (0, groupFile.getFile()) ? c.loadGroup (groupFile.getFile(), group) : juce::String ("not saved");
+        check (problem.isEmpty() && group == 0 && c.padsIn (0) == 6 && c.soundName (1) == "Hand Clap" && c.soundName (2) == "Toy Clap" && std::abs (c.state.getRawParameterValue ("g1_drive")->load() - 12.0f) < 0.01f
+               && c.groupName (0) == groupFile.getFile().getFileNameWithoutExtension(), "a saved group can be added to another kit" + (problem.isEmpty() ? juce::String() : ": " + problem));
+        while (c.addPad (named ("Rim")) >= 0) {}
+        check (c.loadGroup (groupFile.getFile(), group).isNotEmpty() && c.padsIn (1) == 0, "but not when there is no room");
+        p.ungroup (0);
+        check (p.padsIn (0) == 0 && hear (note (clap)) == clapBefore, "ungrouped pads are as they were");
+        silence();
     }
 
     // Patches and host state round-trip.
@@ -930,7 +1027,7 @@ static void test (InstrumentId id, const juce::File& output)
     for (size_t i = 0; i < instrument.columns.size(); ++i)
     {
         const auto& column = instrument.columns[i];
-        if ((int) i < instrument.pads && ! p.inKit ((int) i)) continue;
+        if (((int) i < instrument.pads && ! p.inKit ((int) i)) || (instrument.pads > 0 && (int) i > instrument.pads)) continue;     // groups have their own check
         auto* edit = find (*editor, "Edit " + column.title);
         if (column.advanced.empty()) { opens = opens && edit == nullptr; continue; }
         if (edit == nullptr) { opens = false; continue; }
@@ -1086,6 +1183,72 @@ static void test (InstrumentId id, const juce::File& output)
         press ("Edit PAD 1");
         check (shown && ! needless && gone && back, "Keyboard Mode shows the keys and their settings, and hides each pad's note");
         p.loadPatch (instrument.factory.front());
+        wait();
+    }
+
+    // Typing plays notes, whatever has the focus in the window, and in both of a kit's modes.
+    for (const bool keys : { false, true })
+    {
+        if (keys && instrument.groups == 0) continue;
+        if (keys) p.setKeyboardMode (true);
+        silence();
+        const juce::KeyPress z ('z'), digit ('1'), save ('s', juce::ModifierKeys::commandModifier, 0);
+        const bool others = ! editor->keyPressed (digit) && ! editor->keyPressed (save);
+        const bool played = editor->keyPressed (z) && run ({}, 8) > 0.01f;
+        const int note = instrument.isDrums && ! keys ? 36 : 48, channel = instrument.isDrums ? 10 : 1;
+        const bool held = p.keyboard.isNoteOn (channel, note);
+        editor->keyStateChanged (false);
+        check (others && played && held && ! p.keyboard.isNoteOn (channel, note), juce::String ("typed notes play and stop") + (keys ? " in Keyboard Mode" : ""));
+        if (keys) p.setKeyboardMode (false);
+    }
+
+    if (instrument.groups > 0)                                  // the group columns and selector
+    {
+        const auto wait = [] { juce::MessageManager::getInstance()->runDispatchLoopUntil (300); };
+        const auto press = [&] (const juce::String& what) { if (auto* b = find (*editor, what); b != nullptr && b->isVisible()) { b->onClick(); wait(); return true; } return false; };
+        const std::function<juce::Button* (juce::Component&, const juce::String&)> reading = [&] (juce::Component& c, const juce::String& text) -> juce::Button*
+        {
+            if (auto* b = dynamic_cast<juce::Button*> (&c); b != nullptr && b->isVisible() && b->getButtonText() == text) return b;
+            for (auto* child : c.getChildren()) if (auto* b = reading (*child, text)) return b;
+            return nullptr;
+        };
+        for (auto& f : instrument.factory) if (f.name == "Groups: Clap and Bass") p.loadPatch (f);
+        wait();
+        snapshot ("-groups");
+        const bool edits = press ("Edit Big Clap") && p.editedGroup == 0 && p.groupSelected && reading (*editor, "Save Group...") != nullptr;
+        press ("Add LFO");
+        const bool lfo = p.state.getRawParameterValue ("g1_lfo2On")->load() > 0.5f;
+        snapshot ("-group-edit");
+        press ("Edit Big Clap");
+        check (edits && lfo && ! p.editing, "a group has its own column, Edit and LFOs");
+        const bool keyed = press ("Keyboard Mode") && p.keyboardPlays() == 0 && reading (*editor, "Big Clap") != nullptr;
+        const bool stepped = press ("Next group") && p.keyboardPlays() == 1 && press ("Next group") && p.keyboardPlays() == -1 && press ("Previous group") && p.keyboardPlays() == 1;
+        snapshot ("-group-keyboard");
+        press ("Keyboard Mode");
+        check (keyed && stepped && ! p.keyboardMode(), "in Keyboard Mode a group selector takes the pad selector's place");
+        const auto columns = p.shownColumns().size();
+        const bool folds = press ("Hide the pads of Bass") && p.shownColumns().size() == columns - 2 && press ("Show the pads of Bass") && p.shownColumns().size() == columns;
+        if (auto* b = reading (*editor, "Ungroup")) b->onClick();
+        wait();
+        check (folds && p.padsIn (1) == 0 && p.padsIn (0) != 0 && ! p.groupSelected, "a group's pads can be folded away, and ungrouped");
+        p.loadPatch (instrument.factory.front());
+        for (int pad = 12; pad < 16; ++pad) set (Instrument::padPrefix (pad) + "on", 1);
+        for (int pad = 0; pad < 8; ++pad) p.setGroup (pad, pad / 2);
+        wait();
+        snapshot ("-group-full");
+        const std::function<juce::Viewport* (juce::Component&)> pane = [&] (juce::Component& c) -> juce::Viewport*
+        { if (auto* v = dynamic_cast<juce::Viewport*> (&c)) return v; for (auto* child : c.getChildren()) if (auto* v = pane (*child)) return v; return nullptr; };
+        auto* view = pane (*editor);
+        const auto inView = [&] (const juce::String& title) { auto* b = find (*editor, title); return b != nullptr && view->getLocalBounds().contains (view->getLocalArea (b, b->getLocalBounds())); };
+        p.groupSelected = false;
+        p.selected = 8; wait();
+        const bool first = inView ("Edit PAD 9") && ! inView ("Edit PAD 8");
+        p.selected = 7; wait();
+        const bool last = inView ("Edit PAD 8") && ! inView ("Edit PAD 9");
+        snapshot ("-scrolled");
+        check (view != nullptr && first && last && view->getViewedComponent()->getWidth() > view->getViewWidth(), "a full kit scrolls, and to the selected pad");
+        p.loadPatch (instrument.factory.front());
+        p.groupSelected = false;
         wait();
     }
 

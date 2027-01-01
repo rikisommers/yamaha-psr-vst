@@ -72,18 +72,19 @@ public:
     void set (size_t i, float v) override { setters[i] (p, v); }
     void commit() override { engine.setParams (p); }
     void midi (juce::uint8 a, juce::uint8 b, juce::uint8 c) override { engine.midi (a, b, c); }
-    void play (int pad, float velocity) override { if constexpr (isKit) engine.play (pad, velocity); else juce::ignoreUnused (pad, velocity); }
+    void play (int pad, float velocity) override { if constexpr (isKit) { if (pad < pads) engine.play (pad, velocity); else engine.playGroup (pad - pads - 1, velocity); } else juce::ignoreUnused (pad, velocity); }
     void render (float* l, float* r, int n) override { engine.render (l, r, n); }
 
-    // A kit has one set of LFOs and effects for each pad, and one for all of them: 'pad' is then the number of pads.
+    // A kit has one set of LFOs and effects for each pad, one for all of them, and one for each group: 'pad' is then the number of pads, and one more than that plus the group.
     static constexpr bool isKit = std::is_same_v<Engine, DrumDesigner>;
-    juce::String prefix (int pad) const { return ! isKit ? juce::String() : pad < pads ? padPrefix (pad) : juce::String (allPads); }
+    juce::String prefix (int pad) const { return ! isKit ? juce::String() : pad < pads ? padPrefix (pad) : pad == pads ? juce::String (allPads) : groupPrefix (pad - pads - 1); }
     const ParamDef& def (const juce::String& id) const { return params[(size_t) indexOf (isKit ? "p1_" + id : id)]; }       // pads are alike
     bool has (const juce::String& id) const { return indexOf (isKit ? "p1_" + id : id) >= 0; }
     std::pair<int, juce::String> split (const juce::String& id) const
     {
         if constexpr (! isKit) return { 0, id };
         if (id.startsWith (allPads)) return { pads, id.substring (4) };
+        if (id[0] == 'g' && id[2] == '_') return { pads + 1 + (id[1] - '1'), id.substring (3) };
         const int at = id.indexOfChar ('_');
         return at < 2 ? std::pair { -1, id } : std::pair { id.substring (1, at).getIntValue() - 1, id.substring (at + 1) };
     }
@@ -94,7 +95,7 @@ public:
         else return [this, v, pad, pre = prefix (pad)] (const juce::String& id)
         {
             const auto full = pre + id;
-            if (pad == pads)
+            if (pad >= pads)
             {
                 if (indexOf (full) < 0) return id == "chipClock" ? 100.0f : 0.0f;
                 if (id.startsWith ("lfo") && id.endsWith ("Module")) return v (full) > 1.5f ? 4.0f : v (full);
@@ -1248,6 +1249,7 @@ std::unique_ptr<Instrument> makeDrumDesigner()
     static constexpr int notes[numPads] = { 36, 35, 38, 37, 39, 42, 46, 41, 45, 48, 49, 56, 40, 44, 47, 51 };
     static constexpr float pans[numPads] = { 0, 0, 0, -0.2f, 0.15f, 0.3f, 0.3f, -0.35f, 0, 0.35f, -0.4f, 0.4f, 0, 0, 0, 0 };
     constexpr int kitSize = 12;                                 // pads in the factory kits; the rest wait to be added
+    i->initial.repeat = true;
     for (int n = 0; n < numPads; ++n)
     {
         auto& pad = i->initial.pads[(size_t) n];
@@ -1346,7 +1348,7 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         i->columns.push_back ({ "PAD " + juce::String (n + 1), { pre + "engine", pre + "tune", "decay", pre + "level" }, {
             { { "PITCH SWEEP", drumColour, own ({ "sweep", "sweepTime" }) }, { "AMP", pitchColour, own ({ "ampAttack", "ampHold", "ampDecay", "velocity" }), -1, [pre, off] (const ValueOf& v)
             { const float decay = v (pre + "ampDecay"); return EnvelopeView { psr::holdCurve (v (pre + "ampAttack"), v (pre + "ampHold"), decay >= Pad::maxDecayMs ? -1.0f : decay, off (v (pre + "ampRelease"))) }; } },
-              { "PAD", padColour, own ({ "pan", "note", "choke" }), -1, {}, [pre] (const juce::String& id, const ValueOf& v) { return id == pre + "pan" || v ("keyMode") < 0.5f; } } },
+              { "PAD", padColour, own ({ "pan", "note", "choke" }), -1, {}, [pre] (const juce::String& id, const ValueOf& v) { return id == pre + "pan" || (v ("keyMode") < 0.5f && v (pre + "group") < 0.5f); } } },
             { { "ANALOG", drumColour, own ({ "tone", "toneDecay", "click", "noise", "noiseDecay", "noiseTone", "noiseClock", "bursts" }), Pad::analog },
               { "FM", fmColour, own (operators[0]), Pad::fm, i->drumGraph (pre + "op", pre + "chipClock") }, { "FM MODULATOR", fmColour, own (operators[1]), Pad::fm, i->drumGraph (pre + "mod", pre + "chipClock") },
               { "DIGITAL", dsgColour, own ({ "chipType", "chipDecay", "dacBits" }), Pad::digital } },
@@ -1431,6 +1433,64 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         }
         i->since (first, 13);
         if (n == 0) i->soundBlocks.back().size = (int) (i->params.size() - first);
+    }
+
+    // Groups: pads played, tuned and processed as one.
+    i->groups = DrumDesigner::numGroups;
+    i->sections.push_back ({ "Groups", (int) i->params.size() });
+    {
+        const size_t first = i->params.size();
+        for (int n = 0; n < numPads; ++n)
+            i->choice (Instrument::padPrefix (n) + "group", "P" + juce::String (n + 1) + " Group", "Group", { "None", "A", "B", "C", "D" }, [n] (P& p) -> auto& { return p.pads[(size_t) n].group; });
+        i->toggle ("kitRepeat", "Repeat Kit", "Repeat", [] (P& p) -> auto& { return p.repeat; }, "In Kit mode, keys above and below the kit's notes play it again, whole octaves away, so it can be played from any octave");
+        i->columns[numPads].advanced[0].push_back ({ "KIT", drumColour, { "kitRepeat" }, -1, {}, [] (const juce::String&, const ValueOf& v) { return v ("keyMode") < 0.5f; } });
+        i->choice ("keyGroup", "Keyboard Plays", "Plays", { "Whole Kit", "Group A", "Group B", "Group C", "Group D" }, [] (P& p) -> auto& { return p.keyGroup; });
+        i->since (first, 14);
+    }
+    for (int g = 0; g < DrumDesigner::numGroups; ++g)
+    {
+        using G = DrumDesigner::Group;
+        const size_t first = i->params.size();
+        const int place = numPads + 1 + g;
+        const auto pre = Instrument::groupPrefix (g), letter = juce::String::charToString ((juce::juce_wchar) ('A' + g)), title = "Group " + letter + " ";
+        i->sections.push_back ({ title.trimEnd(), (int) first });
+        const auto of = [g] (auto G::* f) { return [g, f] (P& p) -> auto& { return p.groups[(size_t) g].*f; }; };
+        const auto shape = of (&G::shape);
+        const auto own = [&pre] (juce::StringArray ids) { for (auto& id : ids) id = pre + id; return ids; };
+        i->number (pre + "tune", title + "Tune", "Tune", -24, 24, 0, " st", of (&G::tune), "Moves every pad in the group, on top of its own Tune");
+        i->number (pre + "level", title + "Level", "Level", -48, 12, -12, " dB", of (&G::level));
+        i->number (pre + "pan", title + "Pan", "Pan", -1, 1, 0, "", of (&G::pan), "On top of each pad's own Pan");
+        i->integer (pre + "note", title + "Note", "Note", 0, 127, of (&G::note), "The MIDI note that plays the whole group as it is tuned. Across Keys and Keyboard Mode go up and down from here");
+        i->integer (pre + "choke", title + "Choke Group", "Choke", 0, 4, of (&G::choke), "Groups and pads with the same number cut each other off").off = ParamDef::atMin;
+        i->toggle (pre + "across", title + "Across Keys", "Across Keys", of (&G::across), "Also play the group on every key from Low to High, at the pitch of the key. The other pads keep their own notes");
+        i->integer (pre + "low", title + "Low Key", "Low", 0, 127, of (&G::low), "The lowest key that plays the group");
+        i->integer (pre + "high", title + "High Key", "High", 0, 127, of (&G::high), "The highest key that plays the group");
+        i->number (pre + "keyNoise", title + "Noise Follow", "Noise", 0, 1, 0.5f, "", of (&G::noiseFollow), "How far the noise moves with the key and with the group's Tune, on Analog and Digital pads. 0 %: not at all. 100 %: an octave for an octave").percent = true;
+        i->number (pre + "keyFilter", title + "Filter Follow", "Filter", 0, 1, 0.5f, "", of (&G::filterFollow), "How far the Cutoffs of the pads and of the group move with the key and with the group's Tune").percent = true;
+        const auto groupFilter = own (i->addFilter (pre, title, shape, true)), groupLfo = own (i->addLfo (pre, title, shape, false));
+        auto crusher = own (i->addCrusher (pre, title, shape));
+        for (auto* id : { "overflow", "drive" }) crusher.removeString (pre + id);        // on the column
+        const auto heading = [&] (const char* x) { return "GROUP " + letter + ": " + x; };
+        i->columns.push_back ({ "GROUP " + letter, { pre + "overflow", pre + "tune", pre + "drive", pre + "level" }, {
+            { { heading ("PLAY"), pitchColour, own ({ "pan", "note", "choke", "across", "low", "high", "keyNoise", "keyFilter" }), -1, {}, [pre] (const juce::String& id, const ValueOf& v) { return (id != pre + "low" && id != pre + "high") || v (pre + "across") > 0.5f; } } },
+            { { heading ("CRUSHER"), aliasColour, crusher } },
+            { i->filterPanel (heading ("FILTER"), groupFilter, pre), i->drumLfoPanel (heading ("LFO 1"), groupLfo, pre, place) } } });
+        const auto mixEnvelope = i->addMixEnvelope (pre, title, heading ("CRUSHER MIX ENVELOPE"), place, shape);
+        i->columns.back().advanced[1].push_back (mixEnvelope);
+        for (int m = 0; m < i->lfoCount; ++m)
+        {
+            const auto field = [g, m] (P& p) -> auto& { return p.groups[(size_t) g].shape.aliasLfos[(size_t) m]; };
+            const auto id = pre + Instrument::lfoId (m), name = title + i->lfoTitle (m);
+            i->lfoBasics (id, name, field, false);
+            i->lfoTimes (id, name, field);
+            i->kitLfoModule (id, name, field, false);
+            i->lfoLinks (id, name, field);
+            i->columns.back().advanced.push_back ({ i->lfoPanel (m, place) });
+            i->addAliasOneWay (id, name, field);
+        }
+        i->addLfoAttack (pre, title, shape);
+        i->since (first, 14);
+        i->groupKeyPanels.push_back ({ "KEYBOARD", pitchColour, { pre + "note", pre + "keyNoise", pre + "keyFilter" } });
     }
     i->keyPanel = PanelSpec { "KEYBOARD", pitchColour, { "keyRoot", "keyNoise", "keyFilter" } };
 
@@ -1537,6 +1597,17 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         for (int n = names.size(); n < kitSize; ++n) values[(size_t) i->indexOf (Instrument::padPrefix (n) + Instrument::inKit)] = 0;
         for (auto& [id, v] : changes) values[(size_t) i->indexOf (id)] = v;
     };
+    // And one with groups: a layered clap on one key, and a bass across the upper ones
+    {
+        kit ("Groups: Clap and Bass", { "Toy Kick", "Fat Kick", "Toy Snare", "Hand Clap", "Toy Clap", "Toy Closed Hat", "Toy Open Hat", "FM Boom", "Chip Conga", "Stick" });
+        auto& made = i->factory.back();
+        const std::pair<const char*, float> changes[] = { { "p4_group", 1 }, { "p5_group", 1 }, { "p10_group", 1 }, { "p4_level", -6 }, { "p5_level", -12 }, { "p10_level", -16 }, { "p4_pan", 0 }, { "p5_pan", 0 }, { "p10_pan", 0 },
+            { "g1_note", 39 }, { "g1_overflow", S::clip }, { "g1_drive", 8 }, { "g1_level", -4 },
+            { "p8_group", 2 }, { "p9_group", 2 }, { "p8_tune", 65.41f }, { "p9_tune", 130.81f }, { "p8_sweep", 7 }, { "p9_level", -14 }, { "p8_pan", 0 }, { "p9_pan", 0 }, { "p8_ampRelease", 120 }, { "p9_ampRelease", 120 },
+            { "g2_note", 60 }, { "g2_across", 1 }, { "g2_low", 52 }, { "g2_filterType", S::lowPass24 }, { "g2_cutoff", 900 }, { "g2_filterEnv", 2 }, { "g2_filterDecay", 200 }, { "p11_on", 0 }, { "p12_on", 0 } };
+        for (auto& [id, v] : changes) made.values[(size_t) i->indexOf (id)] = v;
+        made.groups = { "Big Clap", "Bass" };
+    }
     keys ("Keys: Layered Clap", { "Hand Clap", "Toy Clap", "Stick" }, { { "p1_level", -6 }, { "p2_level", -12 }, { "p2_filterType", S::highPass }, { "p2_cutoff", 3000 }, { "p3_level", -16 }, { "p3_pan", 0 } });
     keys ("Keys: Chip Mallet", { "FM Cowbell", "Chip Conga", "Stick" }, { { "p1_tune", 261.63f }, { "p2_tune", 261.63f }, { "p2_level", -10 }, { "p2_chipDecay", 260 }, { "p3_level", -18 }, { "p3_pan", 0 } });
     keys ("Keys: Tom Bass", { "FM Boom", "Fat Kick" }, { { "p1_tune", 65.41f }, { "p2_tune", 65.41f }, { "p1_sweep", 7 }, { "p2_sweep", 7 }, { "p2_level", -8 }, { "p1_ampRelease", 120 }, { "p2_ampRelease", 120 } });

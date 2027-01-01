@@ -1,5 +1,6 @@
 // Sixteen independent drum pads, any of which can be left out of the kit. Each picks one of three sources and has its own pitch sweep,
 // filter, LFOs, aliasing with an envelope on its mix, and level:  source -> velocity -> VoiceShaper -> amp envelope -> pan.
+// Pads can be grouped: a group is played, tuned and processed as if it were one pad, through a MixBus of its own.
 // The mix of all pads then goes through one more crusher, filter and set of LFOs, so they can distort together.
 // As a kit each pad has its own note; as a keyboard the whole kit is one instrument, played at any pitch.
 #pragma once
@@ -36,6 +37,7 @@ struct PadParams
     float releaseMs = maxDecayMs;                                   // once the key is let go; off: the sound doesn't notice
     float velocity = 1.0f, pan = 0.0f;
     int note = 36, choke = 0;                                       // choke group, 0 = none
+    int group = 0;                                                  // 1-4, 0 = none; a grouped pad follows the group's note and choke
     bool on = true;                                                 // in the kit
     ShapeParams shape = startingShape();
     static ShapeParams startingShape() { ShapeParams s; for (auto& o : s.aliasLfos) o.on = false; return s; }
@@ -147,6 +149,9 @@ public:
     bool isAwake() const { return awake; }
     void choke() { fadeStep = 1000.0f / (5.0f * rate); }        // 5 ms
 
+    // The same for the group the pad is in, which can change while it sounds.
+    void shift (const Key& by) { group = by; }
+
     void noteOff (int note) { if (awake && key.note == note) { key.note = -1; letGo = true; } }
     void allNotesOff() { noteOff (key.note); }
 
@@ -249,13 +254,15 @@ private:
             const auto& o = knobs.shape.aliasLfos[(size_t) x.target];
             if (o.module == ShapeParams::AliasLfo::place) moved.movePlace (o.placeTarget, x.change); else moved.move (o.sourceTarget[(size_t) knobs.engine], x.change);
         }
-        if (key.noise != 0.0f)
+        if (group.semitones != 0.0f) moved.shape.pitchMoved += group.semitones;
+        const float noiseShift = key.noise + group.noise, cutoffShift = key.filter + group.filter;
+        if (noiseShift != 0.0f)
         {
-            const float ratio = std::exp2 (key.noise);
+            const float ratio = std::exp2 (noiseShift);
             moved.noiseTone = std::clamp (moved.noiseTone * ratio, 20.0f, 14000.0f);
             moved.noiseClock *= ratio;
         }
-        if (key.filter != 0.0f) moved.shape.cutoff *= std::exp2 (key.filter);
+        if (cutoffShift != 0.0f) moved.shape.cutoff *= std::exp2 (cutoffShift);
         if (letGo && stage != release && moved.releaseMs < PadParams::maxDecayMs) stage = release;
         const auto& p = moved;
         shaper.control (p.shape);
@@ -299,14 +306,14 @@ private:
                 chip.setRhythmVoicing (v);
                 chip.setRhythmPitch (v.kickHz);
                 chip.setDacBits (p.dacBits);
-                chip.setNoiseRate (std::exp2 (key.noise));
+                chip.setNoiseRate (std::exp2 (noiseShift));
                 if (chipOutput.configure (Ym2163::nativeRate, rate, p.shape)) chipClean.reset();
                 if (! chipOutput.runsClean()) break;
                 v.kickHz = v.snareHz = hz;
                 chipClean.setRhythmVoicing (v);
                 chipClean.setRhythmPitch (hz);
                 chipClean.setDacBits (p.dacBits);
-                chipClean.setNoiseRate (std::exp2 (key.noise));
+                chipClean.setNoiseRate (std::exp2 (noiseShift));
                 break;
             }
         }
@@ -382,7 +389,7 @@ private:
     VoiceShaper<1> shaper;
 
     Stage stage = attack;
-    Key key;
+    Key key, group;
     bool letGo = false;
     float rate = 48000.0f, hz = 60.0f, gain = 1.0f, noiseStep = 0.5f;
     float amp = 0.0f, attackStep = 1.0f, decayCoeff = 1.0f, releaseCoeff = 1.0f, holdLeft = 0.0f, fade = 1.0f, fadeStep = 0.0f, panLeft = 1.0f, panRight = 1.0f;
@@ -390,16 +397,88 @@ private:
     bool awake = false, stale = false;
 };
 
+// One more crusher, filter and set of LFOs on a stereo mix, then its level.
+class MixBus
+{
+public:
+    void prepare (double sampleRate)
+    {
+        shaper.link();
+        shaper.prepare (sampleRate);
+        rate = (float) sampleRate;
+        for (auto& d : dc) d.prepare (sampleRate);
+        gain = -1.0f;
+        reset();
+    }
+    void reset()
+    {
+        shaper.reset();
+        modulation.reset();
+        for (auto& d : dc) d.reset();
+        untilControl = 0;
+    }
+    void noteOn (const ShapeParams& p, float velocity, bool fromSilence)
+    {
+        for (int side = 0; side < 2; ++side) shaper.noteOn (side, 60.0f, velocity, p);
+        modulation.noteOn (p, fromSilence);
+    }
+    // filterShift: octaves, from the key. 'finish' gets each sample and its gain.
+    template <typename Finish> void process (const ShapeParams& p, float filterShift, float targetGain, float* left, float* right, int numSamples, Finish&& finish)
+    {
+        if (gain < 0.0f) gain = targetGain;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            if (--untilControl <= 0)
+            {
+                auto moved = modulation.apply (p, 1000.0f * VoiceShaper<2>::controlBlock / rate);
+                if (filterShift != 0.0f) moved.cutoff *= std::exp2 (filterShift);
+                shaper.control (moved);
+                live.show (shaper, modulation, moved);
+                untilControl = VoiceShaper<2>::controlBlock;
+            }
+            float x[2] { left[i], right[i] };
+            shaper.insert (x);
+            for (size_t side = 0; side < 2; ++side)             // lopsided drums pick up an offset when driven
+            {
+                const float centred = dc[side] (x[side]);
+                if (p.overflow != ShapeParams::none) x[side] = centred;
+            }
+            gain += (targetGain - gain) * 0.002f;
+            finish (i, x[0] * gain, x[1] * gain);
+        }
+    }
+    LiveShape live;
+
+private:
+    VoiceShaper<2> shaper;                                      // left, right
+    std::array<DcBlocker, 2> dc;
+    AliasModulation modulation;
+    float gain = -1.0f, rate = 48000.0f;
+    int untilControl = 0;
+};
+
 class DrumDesigner
 {
 public:
-    static constexpr int numPads = 16;
+    static constexpr int numPads = 16, numGroups = 4;
+    struct Group
+    {
+        float tune = 0.0f, level = 0.0f, pan = 0.0f;            // semitones on top of each pad's own; dB
+        int note = 60, choke = 0;                               // plays all its pads as they are tuned
+        bool across = false;                                    // also plays from 'low' to 'high', at a pitch that follows the key
+        int low = 60, high = 127;
+        float noiseFollow = 1.0f, filterFollow = 1.0f;          // how much of Tune, and of the key's distance from the note, they move by
+        ShapeParams shape = PadParams::startingShape();
+    };
     struct Params
     {
         std::array<PadParams, numPads> pads;
+        std::array<Group, numGroups> groups;
         ShapeParams all = PadParams::startingShape();           // crusher, filter and LFOs on the mix
         float level = 0.0f;                                     // dB, after those
-        bool keyboard = false;                                  // every pad in the kit plays on every key, at its own pitch on the root
+        bool repeat = false;                                    // keys above and below the kit's notes play it again, whole octaves away
+        bool keyboard = false;                                  // one instrument on every key: every pad in the kit, or one group
+        int keyGroup = 0;                                       // which; 0 = the whole kit, at its own pitch on the root. A group has its own note for that
         int root = 60;
         float noiseFollow = 1.0f, filterFollow = 1.0f;          // how much of the key's distance from the root they move by
     };
@@ -407,27 +486,29 @@ public:
     void prepare (double sampleRate)
     {
         for (auto& pad : pads) pad.prepare (sampleRate);
-        mix.link();
+        for (auto& bus : groupBus) bus.prepare (sampleRate);
         mix.prepare (sampleRate);
-        modulation.reset();
-        rate = (float) sampleRate;
-        for (auto& d : dc) d.prepare (sampleRate);
-        untilControl = 0;
-        gain = -1.0f;
     }
     void reset()
     {
         for (auto& pad : pads) pad.reset();
+        for (auto& bus : groupBus) bus.reset();
         mix.reset();
-        modulation.reset();
-        for (auto& d : dc) d.reset();
-        untilControl = 0;
     }
     void setParams (const Params& p)
     {
         for (size_t i = 0; i < numPads; ++i) if (params.pads[i].on && ! p.pads[i].on) pads[i].choke();
         params = p;
-        targetGain = std::pow (10.0f, p.level / 20.0f);
+        const auto gainOf = [] (float db) { return std::pow (10.0f, db / 20.0f); };
+        targetGain = gainOf (p.level);
+        grouped = 0;
+        for (size_t g = 0; g < numGroups; ++g) groupGain[g] = gainOf (p.groups[g].level);
+        for (size_t i = 0; i < numPads; ++i)
+        {
+            const int g = p.pads[i].group;
+            pads[i].shift (g > 0 ? follow (p.groups[(size_t) g - 1], -1, p.groups[(size_t) g - 1].tune) : DrumPad::Key {});
+            if (g > 0 && p.pads[i].on) grouped |= 1 << (g - 1);
+        }
     }
 
     void midi (uint8_t status, uint8_t data1, uint8_t data2)
@@ -436,32 +517,100 @@ public:
         if ((status & 0xf0) == 0xb0 && data1 == 123) for (auto& pad : pads) pad.allNotesOff();
         if ((status & 0xf0) == 0x80 || ((status & 0xf0) == 0x90 && data2 == 0)) for (auto& pad : pads) pad.noteOff (data1);
         if ((status & 0xf0) != 0x90 || data2 == 0) return;
-        const float semitones = params.keyboard ? (float) (data1 - params.root) : 0.0f;
-        strike (data1, (float) data2 / 127.0f, { data1, semitones, params.noiseFollow * semitones / 12.0f, params.filterFollow * semitones / 12.0f });
-    }
-
-    // To hear one pad as it is tuned, with any others on its note; on a keyboard, by itself. There is no key to let go.
-    void play (int pad, float velocity) { strike (params.pads[(size_t) pad].note, velocity, {}, params.keyboard ? pad : -1); }
-
-private:
-    void strike (int note, float velocity, const DrumPad::Key& key, int only = -1)
-    {
-        bool any = false;
-        const bool fromSilence = padsAwake() == 0;
+        const int note = data1;
+        const int place = params.repeat && ! params.keyboard ? folded (note) : note;
+        const float velocity = (float) data2 / 127.0f;
+        std::array<DrumPad::Key, numGroups> keys;
+        int mask = 0;
+        float shift = 0.0f;
+        for (size_t g = 0; g < numGroups; ++g)
+        {
+            const auto& group = params.groups[g];
+            const bool pitched = params.keyboard ? params.keyGroup == (int) g + 1 : group.across && note >= group.low && note <= group.high;
+            keys[g] = follow (group, note, pitched ? (float) (note - group.note) : 0.0f);
+            groupPlays[g] = pitched || (! params.keyboard && place == group.note);
+        }
+        const auto whole = [&]
+        {
+            const float semitones = (float) (note - params.root);
+            return DrumPad::Key { note, semitones, params.noiseFollow * semitones / 12.0f, params.filterFollow * semitones / 12.0f };
+        };
+        const bool everything = params.keyboard && params.keyGroup == 0;
+        const auto all = everything ? whole() : DrumPad::Key { note };
         for (int i = 0; i < numPads; ++i)                       // pads sharing a note are layers
         {
             const auto& p = params.pads[(size_t) i];
-            if (! p.on || (only >= 0 && i != only) || (! params.keyboard && p.note != note)) continue;
-            if (p.choke > 0 && ! params.keyboard)
-                for (int j = 0; j < numPads; ++j)
-                    if (params.pads[(size_t) j].choke == p.choke && params.pads[(size_t) j].note != note) pads[(size_t) j].choke();
-            pads[(size_t) i].hit (p, velocity, key);
+            if (everything || (p.group > 0 ? groupPlays[(size_t) p.group - 1] : ! params.keyboard && p.note == place)) mask |= 1 << i;
+        }
+        if (everything) { keys.fill (all); shift = all.filter; }
+        strike (mask, velocity, all, keys, shift, ! params.keyboard);
+    }
+
+    // To hear one pad as it is tuned, with any others on its note; in a group or on a keyboard, by itself. There is no key to let go.
+    void play (int pad, float velocity)
+    {
+        const auto& p = params.pads[(size_t) pad];
+        int mask = 1 << pad;
+        if (p.group == 0 && ! params.keyboard) for (int i = 0; i < numPads; ++i) if (params.pads[(size_t) i].group == 0 && params.pads[(size_t) i].note == p.note) mask |= 1 << i;
+        strike (mask, velocity, {}, {}, 0.0f, ! params.keyboard);
+    }
+    void playGroup (int group, float velocity)
+    {
+        int mask = 0;
+        for (int i = 0; i < numPads; ++i) if (params.pads[(size_t) i].group == group + 1) mask |= 1 << i;
+        strike (mask, velocity, {}, {}, 0.0f, ! params.keyboard);
+    }
+
+private:
+    static DrumPad::Key follow (const Group& g, int note, float semitones) { return { note, semitones, g.noiseFollow * semitones / 12.0f, g.filterFollow * semitones / 12.0f }; }
+    // The key the kit has for one outside its notes, unless that plays a group at its own pitch.
+    int folded (int note) const
+    {
+        int low = 128, high = -1;
+        for (const auto& p : params.pads)
+        {
+            if (! p.on) continue;
+            const auto* group = p.group > 0 ? &params.groups[(size_t) p.group - 1] : nullptr;
+            if (group != nullptr && group->across)              // it has keys of its own
+            {
+                if (note == group->note || (note >= group->low && note <= group->high)) return note;
+                continue;
+            }
+            const int own = group != nullptr ? group->note : p.note;
+            low = std::min (low, own);
+            high = std::max (high, own);
+        }
+        if (high < 0 || (note >= low && note <= high)) return note;
+        const int span = ((high - low) / 12 + 1) * 12;
+        return low + ((note - low) % span + span) % span;
+    }
+    int chokeOf (size_t pad) const { const auto& p = params.pads[pad]; return p.group > 0 ? params.groups[(size_t) p.group - 1].choke : p.choke; }
+
+    void strike (int mask, float velocity, const DrumPad::Key& key, const std::array<DrumPad::Key, numGroups>& groupKeys, float shift, bool chokes)
+    {
+        const bool fromSilence = padsAwake() == 0;
+        int struck = 0, silent = (1 << numGroups) - 1;
+        bool any = false;
+        for (size_t i = 0; i < numPads; ++i) if (const int g = params.pads[i].group; g > 0 && pads[i].isAwake()) silent &= ~(1 << (g - 1));
+        for (size_t i = 0; i < numPads; ++i)
+        {
+            const auto& p = params.pads[i];
+            if (! p.on || ((mask >> i) & 1) == 0) continue;
+            if (const int choke = chokeOf (i); choke > 0 && chokes)
+                for (size_t j = 0; j < numPads; ++j) if (((mask >> j) & 1) == 0 && chokeOf (j) == choke) pads[j].choke();
+            pads[i].hit (p, velocity, p.group > 0 ? groupKeys[(size_t) p.group - 1] : key);
+            if (p.group > 0) struck |= 1 << (p.group - 1);
             any = true;
         }
         if (! any) return;
-        filterShift = key.filter;
-        for (int side = 0; side < 2; ++side) mix.noteOn (side, 60.0f, velocity, params.all);
-        modulation.noteOn (params.all, fromSilence);
+        for (size_t g = 0; g < numGroups; ++g)
+            if ((struck >> g) & 1)
+            {
+                groupShift[g] = groupKeys[g].filter;
+                groupBus[g].noteOn (params.groups[g].shape, velocity, (silent >> g) & 1);
+            }
+        filterShift = shift;
+        mix.noteOn (params.all, velocity, fromSilence);
     }
 
 public:
@@ -469,44 +618,44 @@ public:
     {
         std::fill_n (left, numSamples, 0.0f);
         std::fill_n (right, numSamples, 0.0f);
-        for (int i = 0; i < numPads; ++i)
-            if (auto& pad = pads[(size_t) i]; pad.isAwake()) pad.render (params.pads[(size_t) i], left, right, numSamples);
-            else pad.rest (params.pads[(size_t) i], numSamples);
-        if (gain < 0.0f) gain = targetGain;
-        for (int i = 0; i < numSamples; ++i)
-        {
-            if (--untilControl <= 0)
-            {
-                auto moved = modulation.apply (params.all, 1000.0f * VoiceShaper<2>::controlBlock / rate);
-                if (filterShift != 0.0f) moved.cutoff *= std::exp2 (filterShift);
-                mix.control (moved);
-                liveAll.show (mix, modulation, moved);
-                untilControl = VoiceShaper<2>::controlBlock;
-            }
-            float x[2] { left[i], right[i] };
-            mix.insert (x);
-            for (size_t side = 0; side < 2; ++side)             // lopsided drums pick up an offset when driven
-            {
-                const float centred = dc[side] (x[side]);
-                if (params.all.overflow != ShapeParams::none) x[side] = centred;
-            }
-            gain += (targetGain - gain) * 0.002f;
-            left[i] = protect (x[0] * gain);
-            right[i] = protect (x[1] * gain);
-        }
+        if (grouped == 0) renderPads (left, right, numSamples);
+        else for (int from = 0; from < numSamples; from += chunk) renderGrouped (left + from, right + from, std::min (chunk, numSamples - from));
+        mix.process (params.all, filterShift, targetGain, left, right, numSamples, [&] (int i, float l, float r) { left[i] = protect (l); right[i] = protect (r); });
     }
 
-    const LiveShape& live (int pad) const { return pad < numPads ? pads[(size_t) pad].live : liveAll; }
+    const LiveShape& live (int pad) const { return pad < numPads ? pads[(size_t) pad].live : pad == numPads ? mix.live : groupBus[(size_t) (pad - numPads - 1)].live; }      // then All Pads, then the groups
     int padsAwake() const { return (int) std::count_if (pads.begin(), pads.end(), [] (auto& p) { return p.isAwake(); }); }
 
 private:
+    static constexpr int chunk = 64;
+    void renderPad (size_t i, float* left, float* right, int numSamples)
+    {
+        if (auto& pad = pads[i]; pad.isAwake()) pad.render (params.pads[i], left, right, numSamples);
+        else pad.rest (params.pads[i], numSamples);
+    }
+    void renderPads (float* left, float* right, int numSamples) { for (size_t i = 0; i < numPads; ++i) renderPad (i, left, right, numSamples); }
+    void renderGrouped (float* left, float* right, int numSamples)
+    {
+        float buses[numGroups][2][chunk] {};
+        for (size_t i = 0; i < numPads; ++i)
+            if (const int g = params.pads[i].group; g > 0) renderPad (i, buses[g - 1][0], buses[g - 1][1], numSamples);
+            else renderPad (i, left, right, numSamples);
+        for (size_t g = 0; g < numGroups; ++g)
+        {
+            const auto& p = params.groups[g];
+            if (((grouped >> g) & 1) == 0) continue;
+            const float toLeft = std::min (1.0f, 1.0f - p.pan), toRight = std::min (1.0f, 1.0f + p.pan);
+            groupBus[g].process (p.shape, groupShift[g] + p.filterFollow * p.tune / 12.0f, groupGain[g], buses[g][0], buses[g][1], numSamples, [&] (int i, float l, float r) { left[i] += l * toLeft; right[i] += r * toRight; });
+        }
+    }
+
     std::array<DrumPad, numPads> pads;
-    VoiceShaper<2> mix;                                         // left, right
-    std::array<DcBlocker, 2> dc;
+    std::array<MixBus, numGroups> groupBus;
+    MixBus mix;
     Params params;
-    AliasModulation modulation;
-    LiveShape liveAll;
-    float gain = -1.0f, targetGain = 1.0f, rate = 48000.0f, filterShift = 0.0f;       // octaves, from the key
-    int untilControl = 0;
+    std::array<float, numGroups> groupGain { 1.0f, 1.0f, 1.0f, 1.0f }, groupShift {};
+    std::array<bool, numGroups> groupPlays {};
+    int grouped = 0;                                            // one bit for each group with a pad in it
+    float targetGain = 1.0f, filterShift = 0.0f;                // octaves, from the key
 };
 } // namespace psr

@@ -26,7 +26,7 @@ struct ParamDef
     juce::String text (float value) const;
 };
 
-struct Patch { juce::String name; std::vector<float> values; juce::StringArray sounds {}; juce::String group {}; };     // values in parameter order; sounds: what each pad holds; group: menu heading
+struct Patch { juce::String name; std::vector<float> values; juce::StringArray sounds {}; juce::String group {}; juce::StringArray groups {}; };     // values in parameter order; sounds: what each pad holds; group: menu heading; groups: names of a kit's pad groups
 struct Sound { juce::String category, name; std::vector<float> values; };                      // one pad's parameters
 
 // What a panel's graph shows. 'amount' below 0 turns the shape upside down; at 0 it has no effect, and is dimmed.
@@ -66,7 +66,7 @@ public:
     virtual void set (size_t param, float value) = 0;               // takes effect at commit()
     virtual void commit() = 0;
     virtual void midi (juce::uint8, juce::uint8, juce::uint8) = 0;
-    virtual void play (int /*pad*/, float /*velocity*/) {}          // for kits: one pad, from the panel
+    virtual void play (int /*pad*/, float /*velocity*/) {}          // for kits: one pad, from the panel; pads for all of them, or pads + 1 and up for a group
     virtual void render (float* left, float* right, int numSamples) = 0;
 
     // Where a control is now if an envelope or LFO is moving it; and whether one ever could. Safe from the message thread.
@@ -88,6 +88,11 @@ public:
     struct SoundBlock { juce::String name; int first = 0, size = 0; };
     std::vector<SoundBlock> soundBlocks;
     int keyFirst = 0;
+    // And after the last block: these, each up to the next one, as the host's menus have them.
+    std::vector<std::pair<juce::String, int>> sections;
+    int groups = 0;                                      // that pads can be put in. Their columns come after the one for all pads
+    static juce::String groupPrefix (int group) { return "g" + juce::String (group + 1) + "_"; }
+    std::vector<PanelSpec> groupKeyPanels;               // as keyPanel, for playing just that group
     std::optional<PanelSpec> keyPanel;                   // shown beside the keys while a kit is played as one instrument
     int soundLength() const { int n = soundSize; for (auto& b : soundBlocks) n += b.size; return n; }
     size_t soundParam (int pad, int i) const

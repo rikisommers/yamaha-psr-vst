@@ -124,6 +124,9 @@ Play basses low and bells high: each patch was matched at the sample's own pitch
 
 - A kick is mostly **Sweep**: more semitones for snap, more time for boom.
 - For grit, lower a hat's or snare's **Noise Clk** to about 5 kHz.
+- **Gritty attack**: on a snare, Crush Rate 4 kHz, then in its mix envelope Env Amt 100 %, Decay 60 ms, Sustain 0.
+- **No two hats alike**: Filter Type **Band**, Cutoff 6 kHz, + Add LFO with Module Filter, Shape Random S&H, Rate 8 Hz, Amount 20 %. Leave Key Sync off.
+- **Rolling kit**: on **All Pads**, + Add LFO on Crush Rate, Shape Triangle, Rate 0.25 Hz, Amount 50 %. The whole kit sinks into aliasing and comes back.
 - To glue a kit, use **All Pads**: Overflow **Clip**, Drive about 12 dB, then lower its Level. Each drum keeps its own Tune.
 
 ## Aliasing that moves (PSR YM3806)

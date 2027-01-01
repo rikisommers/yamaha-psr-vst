@@ -271,6 +271,101 @@ static void test (InstrumentId id, const juce::File& output)
         check (all, "LFO 4 added, moving other LFOs, and removed: " + seen.joinIntoString ("; "));
     }
 
+    // Drum Designer: the LFOs and mix envelope of a pad, and of all pads, each setting heard and shown.
+    if (instrument.pads > 0)
+    {
+        using Settings = std::vector<std::pair<juce::String, float>>;
+        struct Heard { std::vector<float> sound; float low = 1e9f, high = -1e9f, dotLow = 9, dotHigh = -9; juce::String note, why; bool dot = false; };
+        const auto listen = [&] (const Settings& settings, const juce::String& watch, const juce::String& rateId)
+        {
+            PsrProcessor fresh (id);
+            fresh.loadPatch (*std::find_if (instrument.factory.begin(), instrument.factory.end(), [] (auto& f) { return f.name == "Blank Kit"; }));
+            fresh.prepareToPlay (48000, 512);
+            const auto read = [&] (const juce::String& param) { return fresh.state.getRawParameterValue (param)->load(); };
+            for (auto& [param, v] : settings) { auto* x = fresh.state.getParameter (param); x->setValueNotifyingHost (x->convertTo0to1 (v)); }
+            Heard h;
+            juce::AudioBuffer<float> block (2, 512);
+            for (int i = 0; i < 90; ++i)
+            {
+                juce::MidiBuffer midi;
+                if (i % 30 == 0) midi.addEvent (juce::MidiMessage::noteOn (10, 36, 0.9f), 0);
+                fresh.processBlock (block, midi);
+                h.sound.insert (h.sound.end(), block.getReadPointer (0), block.getReadPointer (0) + 512);
+                if (fresh.instrument->canMove (watch)) if (const auto at = fresh.instrument->live (watch, read)) { h.low = juce::jmin (h.low, *at); h.high = juce::jmax (h.high, *at); }
+                for (auto& column : fresh.instrument->columns) for (auto& row : column.advanced) for (auto& panel : row) if (panel.graph && panel.ids.contains (rateId))
+                { const auto view = panel.graph (read); h.note = view.note; h.why = view.why; if (view.dot) { h.dot = true; h.dotLow = juce::jmin (h.dotLow, view.dot->level); h.dotHigh = juce::jmax (h.dotHigh, view.dot->level); } }
+            }
+            return h;
+        };
+        const auto difference = [] (const Heard& a, const Heard& b) { double c = 0, s = 0; for (size_t i = 0; i < a.sound.size(); ++i) { c += juce::square (a.sound[i] - b.sound[i]); s += juce::square (a.sound[i]); } return 10 * std::log10 (c / (s + 1e-9) + 1e-12); };
+
+        for (const juce::String pre : { "p1_", "all_" })        // LFO 1 on the filter
+        {
+            Settings base { { "p1_noise", 0.8f }, { "p1_noiseDecay", 400 }, { pre + "cutoff", 800 } };
+            const auto plain = listen (base, pre + "cutoff", pre + "lfoRate");
+            base.push_back ({ pre + "lfoFilter", 3 });
+            const auto off = listen (base, pre + "cutoff", pre + "lfoRate");
+            base.push_back ({ pre + "filterType", 1 });
+            const auto on = listen (base, pre + "cutoff", pre + "lfoRate");
+            base[3].second = 0;
+            const auto still = listen (base, pre + "cutoff", pre + "lfoRate");
+            check (plain.why.startsWith ("turn up") && off.why == "set FILTER Type first" && off.sound == plain.sound && off.high < off.low && on.why.isEmpty() && on.dot && difference (still, on) > -20 && on.low < 400 && on.high > 1600 && still.high < still.low,
+                   pre + "LFO 1 to Filter says that the filter is off, and with it on goes from " + juce::String (on.low, 0) + " to " + juce::String (on.high, 0) + " Hz: " + on.note);
+        }
+
+        juce::StringArray seen;
+        bool all = true;
+        const juce::String lfo = "lfo3";
+        const auto attempt = [&] (const juce::String& pre, Settings base, const Settings& aim, const juce::String& watch)
+        {
+            base.insert (base.end(), { { pre + lfo + "On", 1 }, { pre + lfo + "Rate", 5 }, { pre + lfo + "Amount", 0 } });
+            base.insert (base.end(), aim.begin(), aim.end());
+            const auto still = listen (base, watch, pre + lfo + "Rate"), again = listen (base, watch, pre + lfo + "Rate");
+            base.push_back ({ pre + lfo + "Amount", 0.7f });
+            const auto moved = listen (base, watch, pre + lfo + "Rate");
+            const double db = difference (still, moved);
+            const bool dots = watch.isEmpty() || (still.high < still.low && moved.high > moved.low);
+            const bool good = still.sound == again.sound && db > -45 && dots && moved.why.isEmpty() && moved.dot && moved.dotHigh - moved.dotLow > 0.1f;
+            if (! good) std::cout << "      " << watch << " " << moved.note << " " << moved.why << " " << db << " dB, " << moved.low << " to " << moved.high << ", dot " << moved.dotLow << " to " << moved.dotHigh << std::endl;
+            all = all && good;
+            seen.add (watch + " " + juce::String (juce::roundToInt (db)) + " dB");
+        };
+        static const std::vector<const char*> sources[3] = { { "tone", "toneDecay", "click", "noise", "noiseDecay", "noiseTone", "noiseClock" },
+            { "opMult", "opAttack", "opDecay", "opSustain", "opRelease", "modLevel", "modMult", "modAttack", "modDecay", "modSustain", "modRelease", "feedback" }, { "chipDecay", "dacBits" } };
+        static const char* menus[3] = { "AnalogTarget", "FmTarget", "DigitalTarget" };
+        for (int engine = 0; engine < 3; ++engine)
+            for (size_t t = 0; t < sources[engine].size(); ++t)
+                attempt ("p1_", { { "p1_engine", (float) engine }, { "p1_noise", 0.6f }, { "p1_toneDecay", 300 }, { "p1_noiseDecay", 300 }, { "p1_chipDecay", 400 }, { "p1_tune", 200 }, { "p1_opAttack", 9 }, { "p1_opDecay", t == 3 || t == 4 ? 12.0f : 5.0f }, { "p1_opRelease", t == 3 ? 3.0f : 5.0f }, { "p1_modDecay", 7 }, { "p1_modAttack", 9 }, { "p1_modRelease", 6 }, { "p1_feedback", 3 }, { "p1_dacBits", 4 } },
+                         { { "p1_lfo3Module", 3 }, { juce::String ("p1_lfo3") + menus[engine], (float) t } }, juce::String ("p1_") + sources[engine][t]);
+        check (all, "a pad's LFO 3 on its engine: " + seen.joinIntoString ("; "));
+
+        for (const juce::String pre : { "p1_", "all_" })
+        {
+            seen.clear(); all = true;
+            const bool pad = pre == "p1_";
+            const Settings base { { "p1_engine", 2 }, { "p1_chipDecay", 400 }, { "p1_tune", 200 }, { pre + "filterType", 1 }, { pre + "cutoff", 1000 }, { pre + "resonance", 0.5f }, { pre + "crushRate", 6000 }, { pre + "crushBits", 8 } };
+            attempt (pre, base, { { pre + "lfo3Module", 1 } }, pre + "cutoff");
+            attempt (pre, base, { { pre + "lfo3Module", 1 }, { pre + "lfo3FilterTarget", 1 } }, pre + "resonance");
+            if (pad) attempt (pre, base, { { pre + "lfo3Module", 2 } }, {});
+            const juce::StringArray controls = pad ? juce::StringArray { "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits" } : juce::StringArray { "crushMix", "crushJitter", "crushRate", "crushBits" };
+            for (int t = 0; t < controls.size(); ++t) attempt (pre, base, { { pre + "lfo3Target", (float) (t + 1) } }, pre + controls[t]);
+            auto chained = base;
+            chained.insert (chained.end(), { { pre + "lfo2On", 1 }, { pre + "lfo2Module", 1 }, { pre + "lfo2Amount", 0.5f }, { pre + "lfoFilter", 1 } });
+            for (float which : { 0.0f, 1.0f }) for (float what : { 0.0f, 1.0f })
+                attempt (pre, chained, { { pre + "lfo3Module", pad ? 4.0f : 2.0f }, { pre + "lfo3Lfo", which }, { pre + "lfo3LfoTarget", what } }, pre + (which < 0.5f ? (what < 0.5f ? "lfoRate" : "lfoFilter") : what < 0.5f ? "lfo2Rate" : "lfo2Amount"));
+            check (all, pre + "LFO 3 on everything else: " + seen.joinIntoString ("; "));
+
+            Settings crushed { { "p1_toneDecay", 800 }, { "p1_tune", 300 }, { pre + "crushRate", 3000 }, { pre + "mixAttack", 30 }, { pre + "mixDecay", 150 } };
+            const auto full = listen (crushed, pre + "crushMix", pre + "mixAttack");
+            crushed.push_back ({ pre + "mixEnv", 1 });
+            const auto shaped = listen (crushed, pre + "crushMix", pre + "mixAttack");
+            crushed.push_back ({ pre + "mixSmooth", 1 });
+            const auto smooth = listen (crushed, pre + "crushMix", pre + "mixAttack");
+            check (full.why == "turn up Env Amt" && shaped.why.isEmpty() && shaped.dot && shaped.dotHigh > 0.9f && difference (full, shaped) > -20 && shaped.high > 0.9f && shaped.low < 0.1f && smooth.sound != shaped.sound,
+                   pre + "mix envelope takes Mix from " + juce::String (shaped.low, 2) + " to " + juce::String (shaped.high, 2) + ", and Smooth changes it by " + juce::String (difference (shaped, smooth), 0) + " dB");
+        }
+    }
+
     bool complete = true;
     juce::StringArray shown;
     for (auto& column : instrument.columns)
@@ -279,7 +374,7 @@ static void test (InstrumentId id, const juce::File& output)
         for (auto& row : column.advanced) for (auto& panel : row) shown.addArray (panel.ids);
     }
     int switches = 0;                                           // "in the kit" is set by Add and Remove instead
-    for (auto& d : instrument.params) if ((instrument.pads > 0 && d.id.endsWith ("_on")) || (d.id.startsWith ("lfo") && d.id.endsWith ("On"))) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
+    for (auto& d : instrument.params) if ((instrument.pads > 0 && d.id.endsWith ("_on")) || (d.id.contains ("lfo") && d.id.endsWith ("On"))) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
     check (complete && shown.size() + switches == (int) instrument.params.size(), "every parameter is on the panel once");
 
     {
@@ -346,12 +441,35 @@ static void test (InstrumentId id, const juce::File& output)
         check (! q.loadPatch (file.getFile()), "a sound file isn't mistaken for a kit");
     }
 
+    // A pad's extra LFOs: added on the selected pad only, and part of its sound.
+    if (instrument.pads > 0)
+    {
+        p.loadPatch (instrument.factory.front());
+        p.selected = 2;
+        const bool none = ! p.hasLfo (0);
+        const bool first = p.addLfo() == 0 && p.addLfo() == 1 && p.addLfo() == 2 && p.addLfo() == -1;
+        set ("p3_lfo3Rate", 7); set ("p3_mixEnv", 0.5f);
+        p.selected = 3;
+        const bool alone = ! p.hasLfo (0) && p.soundEdited (2) && ! p.soundEdited (3);
+        p.editing = p.editingAll = true;
+        const bool apart = ! p.hasLfo (0) && p.addLfo() == 0 && p.state.getRawParameterValue ("all_lfo2On")->load() > 0.5f;
+        p.editing = p.editingAll = false;
+        const juce::TemporaryFile file (PsrProcessor::soundExtension);
+        PsrProcessor q (id);
+        const auto get = [&] (const char* param) { return q.state.getRawParameterValue (param)->load(); };
+        const bool travels = p.saveSound (2, file.getFile()) && ! p.soundEdited (2) && q.loadSound (5, file.getFile()) && get ("p6_lfo4On") > 0.5f && std::abs (get ("p6_lfo3Rate") - 7) < 0.01f && std::abs (get ("p6_mixEnv") - 0.5f) < 0.01f && get ("p7_lfo4On") < 0.5f;
+        q.loadSound (5, instrument.sounds.front());
+        check (none && first && alone && apart && travels && get ("p6_lfo4On") < 0.5f, "extra LFOs belong to one pad, and go with its sound");
+        p.selected = 0;
+    }
+
     // Every parameter at both extremes must stay finite and bounded.
     p.loadPatch (instrument.factory.front());
     bool sane = true;
     for (size_t index = 0; index < instrument.params.size(); ++index)
     {
-        if (instrument.pads > 0 && (int) index >= instrument.padStride && index + 1 < instrument.params.size()) continue;      // pads are alike
+        const auto& d_ = instrument.params[index];
+        if (instrument.pads > 0 && (int) index >= instrument.padStride && ! d_.id.startsWith ("p1_") && ! d_.id.startsWith ("all_") && d_.id != "kitLevel") continue;      // pads are alike
         const auto& d = instrument.params[index];
         for (float v : { d.min, d.max })
         {
@@ -644,7 +762,7 @@ static void test (InstrumentId id, const juce::File& output)
         const bool grew = knobs().size() > closedKnobs && editor->getHeight() * width > closedHeight * editor->getWidth() && edit->getToggleState();
         for (auto& row : column.advanced) for (auto& panel : row)           // each envelope on show has its graph
         {
-            if (! panel.graph || (panel.lfo >= 0 && ! p.hasLfo (panel.lfo)) || (panel.engine >= 0 && panel.engine != juce::roundToInt (p.padValue ((int) i, "engine")))) continue;
+            if (! panel.graph || (panel.when && ! panel.when ([&] (const juce::String& param) { return p.state.getRawParameterValue (param)->load(); })) || (panel.lfo >= 0 && ! p.hasLfo (panel.lfo)) || (panel.engine >= 0 && panel.engine != juce::roundToInt (p.padValue ((int) i, "engine")))) continue;
             const std::function<juce::Component* (juce::Component&)> graph = [&] (juce::Component& c) -> juce::Component*
             {
                 if (c.getTitle() == panel.title + " graph") return &c;
@@ -722,6 +840,52 @@ static void test (InstrumentId id, const juce::File& output)
     check (opens, "every Edit button opens its own controls");
     if (auto* last = find (*editor, "Edit " + instrument.columns[(size_t) p.editedColumn()].title)) last->onClick();
     check (knobs().size() == closedKnobs && std::abs (editor->getHeight() - closedHeight) <= 1 && std::abs (editor->getWidth() - width) <= 1, "and closes them again, restoring the window size");
+
+    if (instrument.pads > 0)                                    // only what the chosen engine uses, and the LFO buttons
+    {
+        const auto wait = [] { juce::MessageManager::getInstance()->runDispatchLoopUntil (300); };
+        const std::function<bool (juce::Component&, const juce::String&)> visible = [&] (juce::Component& c, const juce::String& title)
+        {
+            if (&c != editor.get() && ! c.isVisible()) return false;
+            if (c.getTitle() == title) return true;
+            for (auto* child : c.getChildren()) if (visible (*child, title)) return true;
+            return false;
+        };
+        const auto press = [&] (const juce::String& what) { if (auto* b = find (*editor, what)) { b->onClick(); wait(); return true; } return false; };
+        press ("Edit PAD 1");
+        bool right = true;
+        for (int engine = 0; engine < 3; ++engine)
+            for (int type : { 0, 1 })
+            {
+                set ("p1_engine", (float) engine); set ("p1_fmType", (float) type);
+                wait(); wait();
+                const bool good = visible (*editor, "P1 Click") == (engine == 0) && visible (*editor, "P1 FM Decay") == (engine == 1) && visible (*editor, "P1 Mod Decay") == (engine == 1 && type == 0)
+                               && visible (*editor, "P1 Digital DAC Bits") == (engine == 2) && visible (*editor, "P1 Chip Clock") == (engine != 0) && visible (*editor, "P1 Crush Mix");
+                if (! good) std::cout << "      engine " << engine << " type " << type << std::endl;
+                right = right && good;
+            }
+        check (right, "Edit shows only the controls of the chosen engine");
+        set ("p1_engine", 0); set ("p1_fmType", 0);
+        for (const juce::String column : { "PAD 1", "ALL PADS" })
+        {
+            if (column != "PAD 1") press ("Edit " + column);
+            const juce::String pre = column == "PAD 1" ? "p1_" : "all_";
+            const int height = editor->getHeight() * 1000 / editor->getWidth();
+            bool good = press ("Add LFO") && press ("Add LFO") && p.hasLfo (1) && editor->getHeight() * 1000 / editor->getWidth() > height;
+            const std::pair<const char*, float> busy[] = { { "filterType", 1 }, { "lfoFilter", 2 }, { "crushRate", 6000 }, { "mixEnv", 1 }, { "mixDecay", 200 }, { "lfo2Module", pre == "p1_" ? 3.0f : 1.0f }, { "lfo2Amount", 0.5f }, { "lfo3Target", 3 }, { "lfo3Shape", 5 }, { "lfo3Amount", 0.5f } };
+            for (auto& [param, v] : busy) set (pre + param, v);
+            p.playPad (0);
+            run ({}, 8);
+            wait();
+            snapshot ("-modulation-" + column.replaceCharacter (' ', '-'));
+            good = good && press ("Show LFO 2") && find (*editor, "Remove LFO 2") == nullptr && p.hasLfo (0) && press ("Show LFO 2") && press ("Remove LFO 3") && ! p.hasLfo (1) && press ("Remove LFO 2") && ! p.hasLfo (0);
+            check (good, column + ": LFOs can be added, folded away and removed");
+            for (auto& [param, v] : busy) set (pre + param, instrument.params[(size_t) instrument.indexOf (pre + param)].initial);
+        }
+        press ("Edit ALL PADS");
+        p.loadPatch (instrument.factory.front());
+        wait();
+    }
 
     if (instrument.pads > 0)
     {

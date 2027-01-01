@@ -414,8 +414,8 @@ public:
         }
         auto* more = buttons.add (new juce::TextButton ("+ Add LFO"));
         more->setTitle ("Add LFO");
-        more->setTooltip ("Add another LFO. There is room for 8 in all, and any of them can move another one's Rate or Amount");
-        more->setEnabled (buttons.size() <= Instrument::moreLfos);
+        more->setTooltip ("Add another LFO. There is room for " + juce::String (p.instrument->lfoCount + 1) + " in all, and any of them can move another one's Rate or Amount");
+        more->setEnabled (buttons.size() <= p.instrument->lfoCount);
         more->onClick = [&p] { p.addLfo(); };
         for (auto* b : buttons) addAndMakeVisible (b);
     }
@@ -988,7 +988,7 @@ void PsrEditor::timerCallback()
         paste.setEnabled (shownPads != 0 && ! clipboard.values.empty());
         add.setEnabled (shownPads != (1 << pads) - 1);
     }
-    if (kit && psr.editing && ! psr.editingAll && juce::roundToInt (psr.padValue (psr.selected, "engine")) != shownEngine) rebuildAdvanced();
+    if (psr.editing && panelsNow() != shownPanels) rebuildAdvanced();
     for (int i = 0; i < columns.size(); ++i)
         static_cast<Column*> (columns[i])->refresh ((i == psr.selected && kit) || (i == psr.editedColumn() && psr.editing), i == psr.editedColumn() && psr.editing);
     if (psr.editing && lfosNow() != shownLfos) rebuildAdvanced();
@@ -1022,6 +1022,20 @@ int PsrEditor::lfosNow() const
     return bits;
 }
 
+// A kit's pad only shows the panels of its engine.
+bool PsrEditor::isShown (const PanelSpec& spec) const
+{
+    if (spec.engine >= 0 && spec.engine != juce::roundToInt (psr.padValue (psr.selected, "engine"))) return false;
+    return ! spec.when || spec.when ([this] (const juce::String& id) { return psr.state.getRawParameterValue (id)->load(); });
+}
+
+int PsrEditor::panelsNow() const
+{
+    int bits = 0, bit = 0;
+    for (auto& row : psr.instrument->columns[(size_t) psr.editedColumn()].advanced) for (auto& spec : row) bits |= (isShown (spec) ? 1 : 0) << bit++;
+    return bits;
+}
+
 // Shows the selected column's advanced rows, or none, and lays out what sits below them.
 void PsrEditor::rebuildAdvanced()
 {
@@ -1032,7 +1046,7 @@ void PsrEditor::rebuildAdvanced()
     int y = columnsTop + columnsHeight + (instrument.pads > 0 ? soundBarHeight : 0);
     if (psr.editing)
     {
-        shownEngine = instrument.pads > 0 ? juce::roundToInt (psr.padValue (psr.selected, "engine")) : -1;
+        shownPanels = panelsNow();
         for (auto& row : instrument.columns[(size_t) psr.editedColumn()].advanced)
         {
             if (const int n = row.front().lfo; n >= 0)
@@ -1051,7 +1065,7 @@ void PsrEditor::rebuildAdvanced()
             float total = 0.0f;
             for (auto& spec : row)
             {
-                if (spec.engine >= 0 && spec.engine != shownEngine) continue;
+                if (! isShown (spec)) continue;
                 auto* panel = new Panel (psr, spec);
                 panels.add (panel);
                 content.addAndMakeVisible (panel);

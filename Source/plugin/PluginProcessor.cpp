@@ -31,10 +31,19 @@ static juce::AudioProcessorValueTreeState::ParameterLayout createLayout (const I
     for (int pad = 0; pad < instrument.pads; ++pad)
         groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("pad" + juce::String (pad + 1), "Pad " + juce::String (pad + 1), " | "));
 
+    if (instrument.soundExtra > 0)                              // what came later goes last
+        for (int pad = 0; pad <= instrument.pads; ++pad)
+        {
+            const auto name = pad < instrument.pads ? "Pad " + juce::String (pad + 1) : juce::String ("All Pads");
+            groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("modulation" + juce::String (pad + 1), name + " Modulation", " | "));
+        }
+
     for (size_t index = 0; index < instrument.params.size(); ++index)
     {
         const auto& d = instrument.params[index];
-        const size_t pad = instrument.pads > 0 ? index / (size_t) instrument.padStride : 0;
+        const size_t pads = (size_t) instrument.pads, extra = (size_t) instrument.extraFirst;
+        const size_t pad = pads == 0 ? 0 : instrument.soundExtra > 0 && index >= extra ? pads + std::min (pads, (index - extra) / (size_t) instrument.soundExtra)
+                         : index < pads * (size_t) instrument.padStride ? index / (size_t) instrument.padStride : groups.size();
         const auto add = [&] (std::unique_ptr<juce::RangedAudioParameter> p) { if (pad < groups.size()) groups[pad]->addChild (std::move (p)); else layout.add (std::move (p)); };
         const juce::ParameterID id { d.id, d.since };
         switch (d.kind)
@@ -165,7 +174,7 @@ int PsrProcessor::addLfo()
 {
     for (int n = 0; n < Instrument::moreLfos; ++n)
     {
-        const auto id = Instrument::lfoId (n), on = id + "On";
+        const auto id = lfoPrefix() + Instrument::lfoId (n), on = id + "On";
         if (instrument->indexOf (on) < 0 || hasLfo (n)) continue;
         for (size_t i = 0; i < values.size(); ++i) if (const auto& d = instrument->params[i]; d.id.startsWith (id) && d.id != on) setValue (i, d.initial);
         setValue ((size_t) instrument->indexOf (on), 1.0f);
@@ -175,7 +184,7 @@ int PsrProcessor::addLfo()
     return -1;
 }
 
-void PsrProcessor::removeLfo (int n) { if (const int i = instrument->indexOf (Instrument::lfoId (n) + "On"); i >= 0) setValue ((size_t) i, 0.0f); }
+void PsrProcessor::removeLfo (int n) { if (const int i = instrument->indexOf (lfoPrefix() + Instrument::lfoId (n) + "On"); i >= 0) setValue ((size_t) i, 0.0f); }
 
 juce::File PsrProcessor::patchFolder() const
 {
@@ -233,20 +242,24 @@ bool PsrProcessor::loadPatch (const juce::File& file)
 // ---- Single sounds ----------------------------------------------------------------------------
 void PsrProcessor::nameSound (int pad, const juce::String& name) { state.state.setProperty (soundProperty (pad), name, nullptr); }
 
-bool PsrProcessor::soundEdited (int pad) const { return edited (soundReference, (size_t) (pad * instrument->padStride), (size_t) instrument->soundSize); }
+bool PsrProcessor::soundEdited (int pad) const 
+{
+    return edited (soundReference, instrument->soundParam (pad, 0), (size_t) instrument->soundSize)
+        || (instrument->soundExtra > 0 && edited (soundReference, instrument->soundParam (pad, instrument->soundSize), (size_t) instrument->soundExtra));
+}
 
 Sound PsrProcessor::soundOn (int pad) const
 {
     Sound sound { {}, soundName (pad), {} };
-    for (int i = 0; i < instrument->soundSize; ++i) sound.values.push_back (values[(size_t) (pad * instrument->padStride + i)]->load());
+    for (int i = 0; i < instrument->soundLength(); ++i) sound.values.push_back (values[instrument->soundParam (pad, i)]->load());
     return sound;
 }
 
 void PsrProcessor::loadSound (int pad, const Sound& sound)
 {
-    for (int i = 0; i < instrument->soundSize; ++i)
+    for (int i = 0; i < instrument->soundLength(); ++i)
     {
-        const auto index = (size_t) (pad * instrument->padStride + i);
+        const auto index = instrument->soundParam (pad, i);
         setValue (index, sound.values[(size_t) i]);
         soundReference[index] = values[index]->load();
     }
@@ -258,15 +271,14 @@ bool PsrProcessor::saveSound (int pad, const juce::File& file)
     juce::XmlElement xml ("PSRSOUND");
     xml.setAttribute ("instrument", instrument->name);
     const auto sound = soundOn (pad);
-    for (int i = 0; i < instrument->soundSize; ++i)
+    for (int i = 0; i < instrument->soundLength(); ++i)
     {
         auto* e = xml.createNewChildElement ("PARAM");
-        e->setAttribute ("id", instrument->params[(size_t) i].id.substring (Instrument::padPrefix (0).length()));
+        e->setAttribute ("id", instrument->params[instrument->soundParam (0, i)].id.substring (Instrument::padPrefix (0).length()));
         e->setAttribute ("value", (double) sound.values[(size_t) i]);
     }
     if (file.getParentDirectory().createDirectory().failed() || ! xml.writeTo (file)) return false;
-    const auto first = pad * instrument->padStride;
-    for (int i = 0; i < instrument->soundSize; ++i) soundReference[(size_t) (first + i)] = sound.values[(size_t) i];
+    for (int i = 0; i < instrument->soundLength(); ++i) soundReference[instrument->soundParam (pad, i)] = sound.values[(size_t) i];
     nameSound (pad, file.getFileNameWithoutExtension());
     return true;
 }
@@ -277,13 +289,19 @@ std::optional<Sound> PsrProcessor::readSound (const juce::File& file) const
     if (xml == nullptr || ! xml->hasTagName ("PSRSOUND") || xml->getStringAttribute ("instrument") != instrument->name) return {};
 
     Sound sound { {}, file.getFileNameWithoutExtension(), {} };
-    for (int i = 0; i < instrument->soundSize; ++i) sound.values.push_back (instrument->params[(size_t) i].initial);
+    std::map<juce::String, int> places;
+    for (int i = 0; i < instrument->soundLength(); ++i)
+    {
+        const auto& d = instrument->params[instrument->soundParam (0, i)];
+        sound.values.push_back (d.initial);
+        places[d.id.substring (Instrument::padPrefix (0).length())] = i;
+    }
     for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
-        if (const int i = instrument->indexOf (Instrument::padPrefix (0) + e->getStringAttribute ("id")); i >= 0 && i < instrument->soundSize)
+        if (const auto place = places.find (e->getStringAttribute ("id")); place != places.end())
         {
-            const auto& d = instrument->params[(size_t) i];
+            const auto& d = instrument->params[instrument->soundParam (0, place->second)];
             const float v = (float) e->getDoubleAttribute ("value");
-            if (std::isfinite (v)) sound.values[(size_t) i] = juce::jlimit (d.min, d.max, v);
+            if (std::isfinite (v)) sound.values[(size_t) place->second] = juce::jlimit (d.min, d.max, v);
         }
     return sound;
 }

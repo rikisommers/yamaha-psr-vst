@@ -1,7 +1,8 @@
 // Sixteen independent drum pads, any of which can be left out of the kit. Each picks one of three sources and has its own pitch sweep,
-// filter, LFO, aliasing and level:  source -> velocity -> VoiceShaper -> amp envelope -> pan.
-// The mix of all pads then goes through one more crusher, filter and LFO, so they can distort together.
+// filter, LFOs, aliasing with an envelope on its mix, and level:  source -> velocity -> VoiceShaper -> amp envelope -> pan.
+// The mix of all pads then goes through one more crusher, filter and set of LFOs, so they can distort together.
 #pragma once
+#include <atomic>
 #include "AnalogDrumEngine.h"
 #include "FmChips.h"
 #include "VoiceShaper.h"
@@ -35,7 +36,88 @@ struct PadParams
     float velocity = 1.0f, pan = 0.0f;
     int note = 36, choke = 0;                                       // choke group, 0 = none
     bool on = true;                                                 // in the kit
-    ShapeParams shape;
+    ShapeParams shape = startingShape();
+    static ShapeParams startingShape() { ShapeParams s; for (auto& o : s.aliasLfos) o.on = false; return s; }
+
+    // What LFO 2 and up can move on each engine.
+    enum AnalogTarget { toneTarget, toneDecayTarget, clickTarget, noiseTarget, noiseDecayTarget, noiseToneTarget, noiseClockTarget };
+    enum FmTarget { opMult, opAttack, opDecay, opSustain, opRelease, modLevel, modMult, modAttack, modDecay, modSustain, modRelease, feedbackTarget };
+    enum DigitalTarget { chipDecayTarget, dacBitsTarget };
+    bool moves (Engine e, int target) const
+    {
+        if (engine == e) for (auto& o : shape.aliasLfos) if (o.on && o.module == ShapeParams::AliasLfo::source && o.sourceTarget[(size_t) e] == target) return true;
+        return false;
+    }
+    // 'change' is a share of the knob's range, upwards on the panel; 1 is ten octaves for times and frequencies.
+    void move (int target, float change)
+    {
+        const auto add = [change] (float& x, float lo, float hi) { x = std::clamp (x + change * (hi - lo), lo, hi); };
+        const auto scale = [change] (float& x, float lo, float hi) { x = std::clamp (x * std::exp2 (10.0f * change), lo, hi); };
+        const auto step = [] (int& x, float by, int lo, int hi) { x = (int) std::round (std::clamp ((float) x + by * (float) (hi - lo), (float) lo, (float) hi)); };
+        if (engine == analog)
+            switch (target)
+            {
+                case toneTarget:       add (toneLevel, 0.0f, 1.5f); break;
+                case toneDecayTarget:  scale (toneMs, 3.0f, 3000.0f); break;
+                case clickTarget:      add (click, 0.0f, 1.0f); break;
+                case noiseTarget:      add (noiseLevel, 0.0f, 1.5f); break;
+                case noiseDecayTarget: scale (noiseMs, 3.0f, 3000.0f); break;
+                case noiseToneTarget:  scale (noiseTone, 100.0f, 14000.0f); break;
+                case noiseClockTarget: scale (noiseClock, 500.0f, 40000.0f); break;
+                default: break;
+            }
+        else if (engine == digital)
+        {
+            if (target == chipDecayTarget) scale (chipMs, 5.0f, 3000.0f); else step (dacBits, change, 2, 7);
+        }
+        else if (target == feedbackTarget) step (feedback, change, 0, 7);
+        else if (target == modLevel)       step (mod.level, -change, 0, 63);
+        else
+        {
+            auto& o = target >= modMult ? mod : op;
+            switch (target >= modMult ? target - modMult : target)              // the chip's rates and attenuations run the other way
+            {
+                case opMult:    step (o.mult, change, 0, 15); break;
+                case opAttack:  { const int slowest = std::min (o.attack, 1); step (o.attack, -change, 0, 15); o.attack = std::max (o.attack, slowest); break; }     // 0 would be silent
+                case opDecay:   step (o.decay, -change, 0, 15); break;
+                case opSustain: step (o.sustainLevel, -change, 0, 15); break;
+                case opRelease: step (o.release, -change, 1, 15); break;
+                default: break;
+            }
+        }
+    }
+};
+
+// Where the envelopes and LFOs have taken things, for the display. Any thread may ask.
+class LiveShape
+{
+public:
+    bool awake() const { return running.load (std::memory_order_relaxed); }
+    float control (int target) const { return load (controls, (size_t) target); }              // as AliasLfo::Target, and 0 for the filter's cutoff
+    VoiceShaper<1>::MixEnvelope mixEnvelope() const { return { (int) load (mix, 0), load (mix, 1), load (mix, 2) }; }
+    VoiceShaper<1>::LfoState lfo1() const { return { load (first, 0), load (first, 1), load (first, 2) }; }
+    AliasModulation::Position lfo (size_t i) const { const auto& x = lfos[i]; return { load (x, 0), load (x, 1), load (x, 2), load (x, 3), load (x, 4) }; }
+
+    void sleep() { running.store (false, std::memory_order_relaxed); }
+    void showLfos (const AliasModulation& m) { for (size_t i = 0; i < lfos.size(); ++i) { const auto o = m.position (i); store (lfos[i], { o.ms, o.cycles, o.phase, o.held, o.amount }); } }
+    template <int N> void show (const VoiceShaper<N>& shaper, const AliasModulation& m, const ShapeParams& s)
+    {
+        showLfos (m);
+        const auto e = shaper.mixEnvelope (0);
+        const auto o = shaper.lfo (0);
+        store (mix, { (float) e.stage, e.ms, e.level });
+        store (first, { o.ms, o.phase, o.held });
+        store (controls, { shaper.cutoff (0), shaper.mix (0), s.chipClock, s.leak, s.crushJitter, s.crushRate, std::max (1.0f, (float) s.crushBits - s.bitsLost) });
+        running.store (true, std::memory_order_relaxed);
+    }
+
+private:
+    template <size_t M> static void store (std::array<std::atomic<float>, M>& to, std::initializer_list<float> from) { size_t i = 0; for (float x : from) to[i++].store (x, std::memory_order_relaxed); }
+    template <size_t M> static float load (const std::array<std::atomic<float>, M>& from, size_t i) { return from[i].load (std::memory_order_relaxed); }
+    std::array<std::array<std::atomic<float>, 5>, ShapeParams::moreLfos> lfos {};
+    std::array<std::atomic<float>, 3> mix {}, first {};
+    std::array<std::atomic<float>, 7> controls {};
+    std::atomic<bool> running { false };
 };
 
 class DrumPad
@@ -45,7 +127,16 @@ public:
     {
         rate = (float) sampleRate;
         shaper.prepare (sampleRate);
-        clear();
+        reset();
+    }
+
+    void reset() { clear(); modulation.reset(); rested = 0; }
+
+    // While the pad is silent its free-running LFOs go on, a step at a time.
+    void rest (const PadParams& p, int numSamples)
+    {
+        if (std::none_of (p.shape.aliasLfos.begin(), p.shape.aliasLfos.end(), [] (auto& o) { return o.on; })) { rested = 0; return; }
+        for (rested += numSamples; rested >= 1024; rested -= 1024) { modulation.apply (p.shape, 1024000.0f / rate); live.showLfos (modulation); }
     }
 
     void clear()
@@ -59,6 +150,7 @@ public:
         chipOutput.reset();
         shaper.reset();
         awake = stale = false;
+        live.sleep();
         amp = 0.0f;
         fade = 1.0f;
         fadeStep = 0.0f;
@@ -74,6 +166,9 @@ public:
         gain = v * v;
         fmOutput.rejoin (p.shape);
         chipOutput.rejoin (p.shape);
+        if (! awake && rested > 0) modulation.apply (p.shape, 1000.0f * (float) rested / rate);
+        rested = 0;
+        modulation.noteOn (p.shape, ! awake);
         awake = true;
         age = quiet = 0;
         fade = 1.0f;
@@ -83,16 +178,22 @@ public:
         holdLeft = p.holdMs * 0.001f * rate;
 
         shaper.noteOn (0, 69.0f + 12.0f * std::log2 (p.tune / 440.0f), v, p.shape);
+        // A level that an LFO moves is applied afterwards, so that it can rise from nothing.
+        toneFollows = p.moves (PadParams::analog, PadParams::toneTarget);
+        noiseFollows = p.moves (PadParams::analog, PadParams::noiseTarget);
         control (p);
+        toneGain = toneTo;
+        noiseGain = noiseTo;
+        hitNoise = noiseFollows ? 1.0f : p.noiseLevel;
         untilControl = VoiceShaper<1>::controlBlock;
 
         switch (p.engine)
         {
             case PadParams::analog:
-                tone.trigger (rate, hz, hz, p.toneLevel);
+                tone.trigger (rate, hz, hz, toneFollows ? 1.0f : p.toneLevel);
                 burstsLeft = p.bursts - 1;
                 untilBurst = burstGap();
-                noiseVca.trigger (p.noiseLevel, burstsLeft > 0 ? burstMs : p.noiseMs);
+                noiseVca.trigger (hitNoise, burstsLeft > 0 ? burstMs : moved.noiseMs);
                 break;
             case PadParams::fm:
             {
@@ -125,7 +226,7 @@ public:
             source (p, wet, dry);
             wet *= gain;
             dry *= gain;
-            const float level = std::max (std::abs (wet), std::abs (dry));
+            const float level = std::max ({ std::abs (wet), std::abs (dry), toneFollows || noiseFollows ? unmoved * gain : 0.0f });
             shaper.process (&wet, &dry, l, r);
             advanceAmp();
             l *= amp * fade;
@@ -138,15 +239,21 @@ public:
             if ((float) age > 3.0f * rate && (float) quiet > 0.2f * rate) awake = false;
             if (fade <= 0.0f || (stage == decay && amp < 1e-5f)) { awake = false; stale = true; }
         }
+        if (! awake) live.sleep();
     }
 
 private:
     static constexpr float burstMs = 7.0f;
     int burstGap() const { return (int) (0.011f * rate); }
 
-    void control (const PadParams& p)
+    void control (const PadParams& knobs)
     {
+        moved = knobs;
+        moved.shape = modulation.apply (knobs.shape, 1000.0f * VoiceShaper<1>::controlBlock / rate);
+        for (auto& x : modulation.ops) if (x.op >= 0) moved.move (knobs.shape.aliasLfos[(size_t) x.target].sourceTarget[(size_t) knobs.engine], x.change);
+        const auto& p = moved;
         shaper.control (p.shape);
+        live.show (shaper, modulation, p.shape);
         hz = std::clamp (440.0f * std::exp2 ((shaper.pitch (0) - 69.0f) / 12.0f), 8.0f, 12000.0f);
         const double clock = ChipOutput<1>::clockRatio (p.shape);
         switch (p.engine)
@@ -156,6 +263,9 @@ private:
                 tone.retune (hz);
                 noiseVca.setup (rate, p.noiseTone);
                 noiseStep = std::min (1.0f, p.noiseClock / rate);
+                toneTo = toneFollows ? p.toneLevel : 1.0f;
+                noiseTo = noiseFollows ? p.noiseLevel : 1.0f;
+                if (burstsLeft == 0 && p.noiseMs != knobs.noiseMs) noiseVca.coeff = AnalogDrumEngine::decayCoeff (rate, p.noiseMs);
                 break;
 
             case PadParams::fm:
@@ -222,9 +332,14 @@ private:
         if (burstsLeft > 0 && --untilBurst <= 0)
         {
             untilBurst = burstGap();
-            noiseVca.trigger (p.noiseLevel, --burstsLeft > 0 ? burstMs : p.noiseMs);
+            noiseVca.trigger (hitNoise, --burstsLeft > 0 ? burstMs : moved.noiseMs);
         }
-        wet = dry = tone.next (p.click) + noiseVca.next (noise.next (noiseStep));
+        constexpr float smooth = 1.0f / VoiceShaper<1>::controlBlock;
+        toneGain += (toneTo - toneGain) * smooth;
+        noiseGain += (noiseTo - noiseGain) * smooth;
+        const float ring = tone.next (moved.click), hiss = noiseVca.next (noise.next (noiseStep));
+        unmoved = std::max (std::abs (ring), std::abs (hiss));
+        wet = dry = ring * toneGain + hiss * noiseGain;
     }
 
     void advanceAmp()
@@ -238,7 +353,15 @@ private:
         fade = std::max (0.0f, fade - fadeStep);
     }
 
+public:
+    LiveShape live;
+private:
     enum Stage { attack, hold, decay };
+    PadParams moved;                                            // with LFO 2 and up at work
+    AliasModulation modulation;
+    float toneGain = 1.0f, toneTo = 1.0f, noiseGain = 1.0f, noiseTo = 1.0f, hitNoise = 0.0f, unmoved = 0.0f;
+    bool toneFollows = false, noiseFollows = false;
+    int rested = 0;                                             // samples since the LFOs last moved
     AnalogDrumEngine::BridgedT tone;
     AnalogDrumEngine::NoiseVca noiseVca;
     LfsrNoise noise;
@@ -262,7 +385,7 @@ public:
     struct Params
     {
         std::array<PadParams, numPads> pads;
-        ShapeParams all;                                        // crusher, filter and LFO on the mix
+        ShapeParams all = PadParams::startingShape();           // crusher, filter and LFOs on the mix
         float level = 0.0f;                                     // dB, after those
     };
 
@@ -271,14 +394,17 @@ public:
         for (auto& pad : pads) pad.prepare (sampleRate);
         mix.link();
         mix.prepare (sampleRate);
+        modulation.reset();
+        rate = (float) sampleRate;
         for (auto& d : dc) d.prepare (sampleRate);
         untilControl = 0;
         gain = -1.0f;
     }
     void reset()
     {
-        for (auto& pad : pads) pad.clear();
+        for (auto& pad : pads) pad.reset();
         mix.reset();
+        modulation.reset();
         for (auto& d : dc) d.reset();
         untilControl = 0;
     }
@@ -295,6 +421,7 @@ public:
         if ((status & 0xf0) != 0x90 || data2 == 0) return;
         const float velocity = (float) data2 / 127.0f;
         bool any = false;
+        const bool fromSilence = padsAwake() == 0;
         for (int i = 0; i < numPads; ++i)                       // pads sharing a note are layers
         {
             const auto& p = params.pads[(size_t) i];
@@ -305,7 +432,9 @@ public:
             pads[(size_t) i].hit (p, velocity);
             any = true;
         }
-        if (any) for (int side = 0; side < 2; ++side) mix.noteOn (side, 60.0f, velocity, params.all);
+        if (! any) return;
+        for (int side = 0; side < 2; ++side) mix.noteOn (side, 60.0f, velocity, params.all);
+        modulation.noteOn (params.all, fromSilence);
     }
 
     void render (float* left, float* right, int numSamples)
@@ -313,13 +442,16 @@ public:
         std::fill_n (left, numSamples, 0.0f);
         std::fill_n (right, numSamples, 0.0f);
         for (int i = 0; i < numPads; ++i)
-            if (pads[(size_t) i].isAwake()) pads[(size_t) i].render (params.pads[(size_t) i], left, right, numSamples);
+            if (auto& pad = pads[(size_t) i]; pad.isAwake()) pad.render (params.pads[(size_t) i], left, right, numSamples);
+            else pad.rest (params.pads[(size_t) i], numSamples);
         if (gain < 0.0f) gain = targetGain;
         for (int i = 0; i < numSamples; ++i)
         {
             if (--untilControl <= 0)
             {
-                mix.control (params.all);
+                const auto moved = modulation.apply (params.all, 1000.0f * VoiceShaper<2>::controlBlock / rate);
+                mix.control (moved);
+                liveAll.show (mix, modulation, moved);
                 untilControl = VoiceShaper<2>::controlBlock;
             }
             float x[2] { left[i], right[i] };
@@ -335,6 +467,7 @@ public:
         }
     }
 
+    const LiveShape& live (int pad) const { return pad < numPads ? pads[(size_t) pad].live : liveAll; }
     int padsAwake() const { return (int) std::count_if (pads.begin(), pads.end(), [] (auto& p) { return p.isAwake(); }); }
 
 private:
@@ -342,7 +475,9 @@ private:
     VoiceShaper<2> mix;                                         // left, right
     std::array<DcBlocker, 2> dc;
     Params params;
-    float gain = -1.0f, targetGain = 1.0f;
+    AliasModulation modulation;
+    LiveShape liveAll;
+    float gain = -1.0f, targetGain = 1.0f, rate = 48000.0f;
     int untilControl = 0;
 };
 } // namespace psr

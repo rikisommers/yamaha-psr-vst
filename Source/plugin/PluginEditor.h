@@ -42,6 +42,8 @@ private:
     void select (int column);
     void toggleEdit (int column);
     void rebuildAdvanced();
+    bool isShown (const PanelSpec&) const;
+    int panelsNow() const;                      // one bit for each that is shown
     int lfosNow() const;                        // which there are, and which of them are unfolded
     void fitWindow();
     void showSoundMenu();
@@ -57,7 +59,7 @@ private:
     std::unique_ptr<juce::Component> key;       // row names, where the columns share them
     juce::OwnedArray<juce::Component> columns, panels;
     const int contentWidth;
-    int columnsHeight = 0, soundBarTop = 0, shownEngine = -1, shownPads = -1, shownLfos = 0;
+    int columnsHeight = 0, soundBarTop = 0, shownPanels = 0, shownPads = -1, shownLfos = 0;
     float zoom = 1.0f;                          // as the user last sized it
     bool fitting = false;
     juce::Label soundTitle;

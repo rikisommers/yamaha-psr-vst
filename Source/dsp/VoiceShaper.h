@@ -52,13 +52,14 @@ struct ShapeParams
     {
         enum Target { none, mix, clock, leak, jitter, crushRate, crushBits };
         int target = none, shape = triangle;    // target: while module is aliasing
-        enum Module { aliasing, filter, pitch, oper, otherLfo };
+        enum Module { aliasing, filter, pitch, oper, otherLfo, source };      // source: a drum pad's engine
         enum OpTarget { multiple, opPitch, level, attackTime, decayTime, sustainLevel, releaseTime, detune, sustainFade };
         enum LfoTarget { lfoSpeed, lfoDepth };
         int lfo = 0, lfoTarget = lfoSpeed;      // lfo 0 is the one above, the others are aliasLfos[lfo - 1]. It may be this one
         bool on = true;
         bool oneWay = false;                    // from the knob to one side of it, as on the aliasing controls, instead of both ways
         int module = aliasing, filterTarget = 0, op = 0, opTarget = multiple;              // filterTarget: cutoff, resonance
+        std::array<int, 3> sourceTarget {};     // one for each engine the pad can have
         float rate = 1.0f, amount = 0.5f;
         bool movesPitch() const { return module == pitch || (module == oper && opTarget == opPitch); }
         float semitones() const { return 24.0f * amount * amount * amount; }               // fine at the low end, for vibrato
@@ -148,6 +149,7 @@ public:
                     while (same < i && (ops[same].op != o.op || ops[same].target != o.opTarget)) ++same;
                     if (same < i) ops[same].change += x; else ops[i] = { o.op, o.opTarget, x };
                 }
+                else if (o.module == ShapeParams::AliasLfo::source) ops[i] = { 0, (int) i, x };
                 else if (o.module == ShapeParams::AliasLfo::otherLfo)
                 {
                     auto& to = push[(size_t) std::clamp (o.lfo, 0, (int) N)];
@@ -346,6 +348,7 @@ public:
             const float octaves = p.filterEnv * s.env + p.keyTrack * (s.note - 60.0f) / 12.0f
                                 + p.filterVelocity * (s.velocity - 1.0f) + lfo * p.lfoFilter;
             const float hz = std::clamp (p.cutoff * std::exp2 (octaves), 20.0f, std::min (20000.0f, rate * 0.45f));
+            s.cutoff = hz;
             s.gTarget = std::tan (kPi * hz / rate);
             if (s.g < 0.0f) s.g = s.gTarget;
 
@@ -361,6 +364,10 @@ public:
         mixSmooth = p.mixSmooth;
     }
 
+    // Where the filter is, with everything that moves it; and LFO 1, for the display.
+    float cutoff (int v) const { return voices[(size_t) v].cutoff; }
+    struct LfoState { float ms = 0.0f, phase = 0.0f, held = 0.0f; };                    // ms since the note
+    LfoState lfo (int v) const { const auto& s = voices[(size_t) v]; return { s.age, s.lfoPhase, s.held }; }
     float mix (int v) const { return std::max (0.0f, voices[(size_t) v].mixTarget); }
     struct MixEnvelope { int stage = idle; float ms = 0.0f, level = 0.0f; };            // ms since the stage began
     MixEnvelope mixEnvelope (int v) const { const auto& s = voices[(size_t) v]; return { s.mixStage, s.mixAge, s.mixEnv }; }
@@ -404,7 +411,7 @@ private:
     struct Voice
     {
         float note = 60.0f, velocity = 1.0f, pitch = 60.0f, glide = 0.0f, pitchEnv = 0.0f, age = 0.0f, env = 0.0f;
-        float lfoPhase = 0.0f, held = 0.0f, amp = 1.0f, ampTarget = 1.0f, g = -1.0f, gTarget = 0.1f;
+        float lfoPhase = 0.0f, held = 0.0f, cutoff = 0.0f, amp = 1.0f, ampTarget = 1.0f, g = -1.0f, gTarget = 0.1f;
         float a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f, pre1 = 0.0f, pre2 = 0.0f, crushed = 0.0f, left = 1.0f, right = 1.0f;
         float mix = -1.0f, mixTarget = 1.0f, mixEnv = 0.0f, mixAge = 0.0f;
         Stage stage = idle, mixStage = idle;

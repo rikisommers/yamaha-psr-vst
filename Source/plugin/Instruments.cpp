@@ -114,6 +114,24 @@ public:
     {
         factory.push_back ({ patchName, valuesOf (x) });
     }
+    // Puts the factory patches under headings, in this order.
+    void group (const std::vector<std::pair<const char*, std::vector<const char*>>>& groups)
+    {
+        std::vector<Patch> sorted;
+        for (auto& [heading, names] : groups)
+            for (auto* patchName : names)
+            {
+                const auto found = std::find_if (factory.begin(), factory.end(), [&] (auto& f) { return f.name == patchName; });
+                jassert (found != factory.end());
+                if (found == factory.end()) continue;
+                found->group = heading;
+                sorted.push_back (*found);
+                factory.erase (found);
+            }
+        jassert (factory.empty());
+        sorted.insert (sorted.end(), factory.begin(), factory.end());
+        factory = std::move (sorted);
+    }
 
     // Filter, LFO and aliasing: the same everywhere, so learning one plugin teaches them all.
     // 'shape' maps a P& to its ShapeParams. Ids are returned without their prefix.
@@ -467,9 +485,15 @@ std::unique_ptr<Instrument> makeYm3806()
     variant ("Alias: Broken E. Piano", 0, [] (P& p) { p.shape.crushRate = 6500; p.shape.crushBits = 9; p.shape.crushMix = 0.6f; });
     variant ("Alias: Folded Lead", 10, [] (P& p) { p.shape.overflow = S::fold; p.shape.driveDb = 8; p.shape.crushRate = 14000; p.shape.voices = 1; p.shape.glideMs = 80; p.shape.level = -15; });
     variant ("Fifth Stack", 1, [] (P& p) { p.pairOffset = 7; p.shape.filterType = S::lowPass12; p.shape.cutoff = 900; p.shape.filterEnv = 3; p.shape.decayMs = 600; p.shape.sustain = 0.4f; });
-    for (auto& voice : opqMatchedPresets) { auto p = i->initial; p.patch = voice.patch; if (juce::String (voice.name) == "Round E. Piano") p.shape.level = 9; i->patch (voice.name, p); }
+    for (auto& voice : opqMatchedPresets) { auto p = i->initial; p.patch = voice.patch; p.shape.level += voice.trim; i->patch (voice.name, p); }
     variant ("Alias: Crushed Attack", 0, [] (P& p) { p.shape.crushRate = 5000; p.shape.crushBits = 8; p.shape.mixEnv = 1; p.shape.mixDecayMs = 250; });
     variant ("Alias: Rusting Strings", 2, [] (P& p) { p.shape.crushRate = 7000; p.shape.crushMix = 0.8f; p.shape.mixEnv = 1; p.shape.mixAttackMs = 2500; p.shape.mixSustain = 1; p.shape.mixReleaseMs = 600; p.shape.mixSmooth = true; });
+    i->group ({ { "Keys",   { "E. Piano", "Soft Tines", "Round E. Piano", "Simple Keys", "Quartz Keys", "Classic FM", "Clavi", "Medieval Lute", "Jazz Organ", "Pipe Organ" } },
+                { "Bells",  { "Vibes", "Marimba", "Bell", "Hollow Bell", "Metal Bell", "Cold Metal", "Space Harp" } },
+                { "Bass",   { "Finger Bass", "Deep Bass", "Solid Bass", "Log Bass", "Hollow Bass", "Mono Bass", "Buzz Bass", "Saw Bass", "Dark Metal" } },
+                { "Pads, strings and brass", { "Strings", "Glass Strings", "Swell Pad", "Soft Swell", "Soft Glow", "Steel Pad", "Slow Chorus", "Brass", "Bright Brass", "Horn Synth", "Fifth Stack", "Flute", "Drone Reed" } },
+                { "Leads",  { "Synth Lead", "Square Synth", "Wasp Lead", "Nasal Lead", "Old Radio", "Techno Blip" } },
+                { "Aliasing", { "Alias: Underclocked Bell", "Alias: Broken E. Piano", "Alias: Folded Lead", "Alias: Crushed Attack", "Alias: Rusting Strings" } } });
     return i;
 }
 

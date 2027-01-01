@@ -143,6 +143,18 @@ static void test (InstrumentId id, const juce::File& output)
     for (auto& d : instrument.params) if (instrument.pads > 0 && d.id.endsWith ("_on")) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
     check (complete && shown.size() + switches == (int) instrument.params.size(), "every parameter is on the panel once");
 
+    {
+        juce::StringArray names, groups;
+        bool tidy = true;
+        for (auto& f : instrument.factory)
+        {
+            tidy = tidy && ! names.contains (f.name) && f.group.isEmpty() == instrument.factory.front().group.isEmpty();
+            if (groups.isEmpty() || groups[groups.size() - 1] != f.group) { tidy = tidy && ! groups.contains (f.group); groups.add (f.group); }
+            names.add (f.name);
+        }
+        check (tidy, "patch names are unique, and all are in " + juce::String (groups.size()) + " menu group(s)");
+    }
+
     record = output.isDirectory();
     for (auto& patch : instrument.factory)
     {

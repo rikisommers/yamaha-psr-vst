@@ -907,8 +907,23 @@ void PsrEditor::showPatchMenu()
 {
     juce::PopupMenu menu;
     const auto current = psr.patchName();
-    menu.addSectionHeader ("Factory");
-    for (auto& f : psr.instrument->factory) menu.addItem (f.name, true, f.name == current, [this, &f] { psr.loadPatch (f); });
+    const auto& factory = psr.instrument->factory;
+    if (factory.front().group.isEmpty()) menu.addSectionHeader ("Factory");
+    juce::String heading;
+    int rows = 0;
+    for (auto& f : factory)
+    {
+        if (f.group != heading)                                 // columns of about 20, broken between groups
+        {
+            heading = f.group;
+            const auto size = (int) std::count_if (factory.begin(), factory.end(), [&] (auto& other) { return other.group == heading; }) + 1;
+            if (rows > 0 && rows + size > 20) { menu.addColumnBreak(); rows = 0; }
+            menu.addSectionHeader (heading);
+            ++rows;
+        }
+        ++rows;
+        menu.addItem (f.name, true, f.name == current, [this, &f] { psr.loadPatch (f); });
+    }
     menu.addColumnBreak();
     menu.addSectionHeader ("My patches");
     const auto files = userPatches();

@@ -68,6 +68,29 @@ I measured single notes from Legowelt's DX-FILES pack (Yamaha 4-operator synths 
 | Classic FM | ClassicDXtone | Odd harmonics lead; 12 dB down after 1 s |
 | Square Synth | SquareSynth | Harmonics 1, 2 and 4, held |
 | Space Harp | CosmoHarp2 | Harmonics 2 to 4 and 6, short; the loosest match of the set |
+| Log Bass | Africabass1 | A tone an octave up with its 3rd harmonic, gone in half a second; almost exact |
+| Hollow Bass | Thickbasss | Odd harmonics only, each weaker than the last |
+| Mono Bass | Monobazzz | A full, even fall of harmonics |
+| Buzz Bass | DVABazzz | Harmonics 2 to 4 louder than the note itself |
+| Saw Bass | Synthbazzz | Like a sawtooth: harmonics level out instead of fading |
+| Dark Metal | Evilmetalbazzz | The octave leads, with metallic harmonics above, and it holds |
+| Simple Keys | SimpleFM | Harmonics fall away evenly; 17 dB down after 2.5 s |
+| Quartz Keys | Timex2 | Harmonics 1, 2 and 4 |
+| Medieval Lute | MedivalSynzzz6 | Harmonics 1, 3, 4 and 6; no 2nd or 5th |
+| Cold Metal | 90sAutechre1 | Led by the 2nd and 6th harmonics |
+| Soft Swell | CoolFMsingleNote | Swells for a third of a second, then falls away |
+| Glass Strings | PAD-Strings | Harmonics 2, 3, 4 and 6 with the played note missing |
+| Soft Glow | Softtone1 | Harmonics 4 and 8 lead: sounds high for its key |
+| Steel Pad | Swordfizh | Harmonics 1, 3 and 6, held |
+| Slow Chorus | PWM-FM-Low | Detuned operators beating slowly |
+| Bright Brass | Brassysynth3 | The 4th harmonic leads; a looser match |
+| Drone Reed | FluteSawRaw | A strong fundamental over a flat row of odd harmonics |
+| Wasp Lead | Beevilzzz | Mostly the fundamental, with a buzz on top |
+| Nasal Lead | NasalDuckz | Fundamental and 6th harmonic, little between |
+| Old Radio | Radiotone1 | Fundamental and octave; a looser match |
+| Techno Blip | TechnoBlip3 | Harmonics 2, 3, 7 and 8, over in 0.3 s; very close |
+
+Play basses low and bells high: each patch was matched at the sample's own pitch, and FM gets brighter or duller away from it. Chords, sequences and sliding effects in the pack can't be copied by one voice, so they aren't here.
 
 ## Drums (Drum Designer)
 

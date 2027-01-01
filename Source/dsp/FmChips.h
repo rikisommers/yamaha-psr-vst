@@ -110,9 +110,9 @@ struct OpqPatch
     std::array<OpqOperator, 4> ops {};
 };
 
-struct NamedOpqPatch { const char* name; OpqPatch patch; };
+struct NamedOpqPatch { const char* name; OpqPatch patch; float trim = 0.0f; };     // trim: dB, to sit level with the others
 extern const std::array<NamedOpqPatch, 12> opqPresets;
-extern const std::array<NamedOpqPatch, 11> opqMatchedPresets;
+extern const std::array<NamedOpqPatch, 32> opqMatchedPresets;
 
 class OpqCore
 {

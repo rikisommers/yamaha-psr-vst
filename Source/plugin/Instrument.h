@@ -24,7 +24,7 @@ struct ParamDef
     juce::String text (float value) const;
 };
 
-struct Patch { juce::String name; std::vector<float> values; juce::StringArray sounds {}; };     // values in parameter order; sounds: what each pad holds
+struct Patch { juce::String name; std::vector<float> values; juce::StringArray sounds {}; juce::String group {}; };     // values in parameter order; sounds: what each pad holds; group: menu heading
 struct Sound { juce::String category, name; std::vector<float> values; };                      // one pad's parameters
 
 // What a panel's graph shows. 'amount' below 0 turns the shape upside down; at 0 it has no effect, and is dimmed.

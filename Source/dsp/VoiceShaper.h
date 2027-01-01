@@ -52,7 +52,7 @@ struct ShapeParams
         enum Target { none, mix, clock, leak, jitter, crushRate, crushBits };
         int target = none, shape = triangle;
         float rate = 1.0f, amount = 0.5f;
-        bool sync = true;
+        bool sync = false;                      // on: every note restarts it
     };
     std::array<AliasLfo, 2> aliasLfos;
 

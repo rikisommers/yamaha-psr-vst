@@ -1,6 +1,7 @@
 // Sixteen independent drum pads, any of which can be left out of the kit. Each picks one of three sources and has its own pitch sweep,
 // filter, LFOs, aliasing with an envelope on its mix, and level:  source -> velocity -> VoiceShaper -> amp envelope -> pan.
 // The mix of all pads then goes through one more crusher, filter and set of LFOs, so they can distort together.
+// As a kit each pad has its own note; as a keyboard the whole kit is one instrument, played at any pitch.
 #pragma once
 #include <atomic>
 #include "AnalogDrumEngine.h"
@@ -33,6 +34,7 @@ struct PadParams
 
     float attackMs = 0.0f, holdMs = 0.0f, decayMs = maxDecayMs;     // amp envelope on top of the source's own
     static constexpr float maxDecayMs = 5000.0f;                    // = off
+    float releaseMs = maxDecayMs;                                   // once the key is let go; off: the sound doesn't notice
     float velocity = 1.0f, pan = 0.0f;
     int note = 36, choke = 0;                                       // choke group, 0 = none
     bool on = true;                                                 // in the kit
@@ -123,6 +125,9 @@ private:
 class DrumPad
 {
 public:
+    // How far the key that was played moves the sound. The last two are in octaves.
+    struct Key { int note = -1; float semitones = 0.0f, noise = 0.0f, filter = 0.0f; };     // note: the one to wait for letting go of, or -1
+
     void prepare (double sampleRate)
     {
         rate = (float) sampleRate;
@@ -159,8 +164,13 @@ public:
     bool isAwake() const { return awake; }
     void choke() { fadeStep = 1000.0f / (5.0f * rate); }        // 5 ms
 
-    void hit (const PadParams& p, float midiVelocity)
+    void noteOff (int note) { if (awake && key.note == note) { key.note = -1; letGo = true; } }
+    void allNotesOff() { noteOff (key.note); }
+
+    void hit (const PadParams& p, float midiVelocity, const Key& played)
     {
+        key = played;
+        letGo = false;
         if (stale) clear();                                     // it was cut off mid-sound
         const float v = 1.0f - p.velocity * (1.0f - midiVelocity);
         gain = v * v;
@@ -177,7 +187,7 @@ public:
         if (p.attackMs < 0.1f) amp = 1.0f;
         holdLeft = p.holdMs * 0.001f * rate;
 
-        shaper.noteOn (0, 69.0f + 12.0f * std::log2 (p.tune / 440.0f), v, p.shape);
+        shaper.noteOn (0, 69.0f + 12.0f * std::log2 (p.tune / 440.0f) + key.semitones, v, p.shape);
         // A level that an LFO moves is applied afterwards, so that it can rise from nothing.
         toneFollows = p.moves (PadParams::analog, PadParams::toneTarget);
         noiseFollows = p.moves (PadParams::analog, PadParams::noiseTarget);
@@ -237,7 +247,7 @@ public:
             ++age;
             quiet = level < 1e-4f && std::abs (l) < 1e-4f ? quiet + 1 : 0;
             if ((float) age > 3.0f * rate && (float) quiet > 0.2f * rate) awake = false;
-            if (fade <= 0.0f || (stage == decay && amp < 1e-5f)) { awake = false; stale = true; }
+            if (fade <= 0.0f || (stage >= decay && amp < 1e-5f)) { awake = false; stale = true; }
         }
         if (! awake) live.sleep();
     }
@@ -251,6 +261,14 @@ private:
         moved = knobs;
         moved.shape = modulation.apply (knobs.shape, 1000.0f * VoiceShaper<1>::controlBlock / rate);
         for (auto& x : modulation.ops) if (x.op >= 0) moved.move (knobs.shape.aliasLfos[(size_t) x.target].sourceTarget[(size_t) knobs.engine], x.change);
+        if (key.noise != 0.0f)
+        {
+            const float ratio = std::exp2 (key.noise);
+            moved.noiseTone = std::clamp (moved.noiseTone * ratio, 20.0f, 14000.0f);
+            moved.noiseClock *= ratio;
+        }
+        if (key.filter != 0.0f) moved.shape.cutoff *= std::exp2 (key.filter);
+        if (letGo && stage != release && knobs.releaseMs < PadParams::maxDecayMs) stage = release;
         const auto& p = moved;
         shaper.control (p.shape);
         live.show (shaper, modulation, p.shape);
@@ -293,18 +311,21 @@ private:
                 chip.setRhythmVoicing (v);
                 chip.setRhythmPitch (v.kickHz);
                 chip.setDacBits (p.dacBits);
+                chip.setNoiseRate (std::exp2 (key.noise));
                 if (chipOutput.configure (Ym2163::nativeRate, rate, p.shape)) chipClean.reset();
                 if (! chipOutput.runsClean()) break;
                 v.kickHz = v.snareHz = hz;
                 chipClean.setRhythmVoicing (v);
                 chipClean.setRhythmPitch (hz);
                 chipClean.setDacBits (p.dacBits);
+                chipClean.setNoiseRate (std::exp2 (key.noise));
                 break;
             }
         }
 
         attackStep = 1000.0f / (rate * std::max (0.1f, p.attackMs));
         decayCoeff = p.decayMs >= PadParams::maxDecayMs ? 1.0f : std::exp (-4000.0f / (rate * std::max (1.0f, p.decayMs)));
+        releaseCoeff = std::exp (-4000.0f / (rate * std::max (1.0f, p.releaseMs)));
         panLeft = std::min (1.0f, 1.0f - p.pan);
         panRight = std::min (1.0f, 1.0f + p.pan);
     }
@@ -349,6 +370,7 @@ private:
             case attack: if ((amp += attackStep) >= 1.0f) { amp = 1.0f; stage = hold; } break;
             case hold:   if (--holdLeft <= 0.0f && decayCoeff < 1.0f) stage = decay; break;
             case decay:  amp *= decayCoeff; break;
+            case release: amp *= releaseCoeff; break;
         }
         fade = std::max (0.0f, fade - fadeStep);
     }
@@ -356,7 +378,7 @@ private:
 public:
     LiveShape live;
 private:
-    enum Stage { attack, hold, decay };
+    enum Stage { attack, hold, decay, release };
     PadParams moved;                                            // with LFO 2 and up at work
     AliasModulation modulation;
     float toneGain = 1.0f, toneTo = 1.0f, noiseGain = 1.0f, noiseTo = 1.0f, hitNoise = 0.0f, unmoved = 0.0f;
@@ -372,8 +394,10 @@ private:
     VoiceShaper<1> shaper;
 
     Stage stage = attack;
+    Key key;
+    bool letGo = false;
     float rate = 48000.0f, hz = 60.0f, gain = 1.0f, noiseStep = 0.5f;
-    float amp = 0.0f, attackStep = 1.0f, decayCoeff = 1.0f, holdLeft = 0.0f, fade = 1.0f, fadeStep = 0.0f, panLeft = 1.0f, panRight = 1.0f;
+    float amp = 0.0f, attackStep = 1.0f, decayCoeff = 1.0f, releaseCoeff = 1.0f, holdLeft = 0.0f, fade = 1.0f, fadeStep = 0.0f, panLeft = 1.0f, panRight = 1.0f;
     int fmVoice = 0, burstsLeft = 0, untilBurst = 0, untilControl = 0, age = 0, quiet = 0;
     bool awake = false, stale = false;
 };
@@ -387,6 +411,9 @@ public:
         std::array<PadParams, numPads> pads;
         ShapeParams all = PadParams::startingShape();           // crusher, filter and LFOs on the mix
         float level = 0.0f;                                     // dB, after those
+        bool keyboard = false;                                  // every pad in the kit plays on every key, at its own pitch on the root
+        int root = 60;
+        float noiseFollow = 1.0f, filterFollow = 1.0f;          // how much of the key's distance from the root they move by
     };
 
     void prepare (double sampleRate)
@@ -418,25 +445,38 @@ public:
     void midi (uint8_t status, uint8_t data1, uint8_t data2)
     {
         if ((status & 0xf0) == 0xb0 && data1 == 120) reset();
+        if ((status & 0xf0) == 0xb0 && data1 == 123) for (auto& pad : pads) pad.allNotesOff();
+        if ((status & 0xf0) == 0x80 || ((status & 0xf0) == 0x90 && data2 == 0)) for (auto& pad : pads) pad.noteOff (data1);
         if ((status & 0xf0) != 0x90 || data2 == 0) return;
-        const float velocity = (float) data2 / 127.0f;
+        const float semitones = params.keyboard ? (float) (data1 - params.root) : 0.0f;
+        strike (data1, (float) data2 / 127.0f, { data1, semitones, params.noiseFollow * semitones / 12.0f, params.filterFollow * semitones / 12.0f });
+    }
+
+    // To hear one pad as it is tuned, with any others on its note; on a keyboard, by itself. There is no key to let go.
+    void play (int pad, float velocity) { strike (params.pads[(size_t) pad].note, velocity, {}, params.keyboard ? pad : -1); }
+
+private:
+    void strike (int note, float velocity, const DrumPad::Key& key, int only = -1)
+    {
         bool any = false;
         const bool fromSilence = padsAwake() == 0;
         for (int i = 0; i < numPads; ++i)                       // pads sharing a note are layers
         {
             const auto& p = params.pads[(size_t) i];
-            if (! p.on || p.note != data1) continue;
-            if (p.choke > 0)
+            if (! p.on || (only >= 0 && i != only) || (! params.keyboard && p.note != note)) continue;
+            if (p.choke > 0 && ! params.keyboard)
                 for (int j = 0; j < numPads; ++j)
-                    if (params.pads[(size_t) j].choke == p.choke && params.pads[(size_t) j].note != data1) pads[(size_t) j].choke();
-            pads[(size_t) i].hit (p, velocity);
+                    if (params.pads[(size_t) j].choke == p.choke && params.pads[(size_t) j].note != note) pads[(size_t) j].choke();
+            pads[(size_t) i].hit (p, velocity, key);
             any = true;
         }
         if (! any) return;
+        filterShift = key.filter;
         for (int side = 0; side < 2; ++side) mix.noteOn (side, 60.0f, velocity, params.all);
         modulation.noteOn (params.all, fromSilence);
     }
 
+public:
     void render (float* left, float* right, int numSamples)
     {
         std::fill_n (left, numSamples, 0.0f);
@@ -449,7 +489,8 @@ public:
         {
             if (--untilControl <= 0)
             {
-                const auto moved = modulation.apply (params.all, 1000.0f * VoiceShaper<2>::controlBlock / rate);
+                auto moved = modulation.apply (params.all, 1000.0f * VoiceShaper<2>::controlBlock / rate);
+                if (filterShift != 0.0f) moved.cutoff *= std::exp2 (filterShift);
                 mix.control (moved);
                 liveAll.show (mix, modulation, moved);
                 untilControl = VoiceShaper<2>::controlBlock;
@@ -477,7 +518,7 @@ private:
     Params params;
     AliasModulation modulation;
     LiveShape liveAll;
-    float gain = -1.0f, targetGain = 1.0f, rate = 48000.0f;
+    float gain = -1.0f, targetGain = 1.0f, rate = 48000.0f, filterShift = 0.0f;       // octaves, from the key
     int untilControl = 0;
 };
 } // namespace psr

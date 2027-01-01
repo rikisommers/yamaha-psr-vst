@@ -28,7 +28,7 @@ struct ShapeParams
     // LFO
     enum LfoShape { triangle, sine, saw, ramp, square, random };
     int lfoShape = triangle;
-    float lfoRate = 5.5f, lfoDelayMs = 0.0f, lfoPitch = 0.0f, lfoFilter = 0.0f, lfoAmp = 0.0f;            // semitones, octaves, 0-1
+    float lfoRate = 5.5f, lfoDelayMs = 0.0f, lfoAttackMs = 0.0f, lfoPitch = 0.0f, lfoFilter = 0.0f, lfoAmp = 0.0f;            // semitones, octaves, 0-1
     bool lfoSync = true;
     // Aliasing
     float chipClock = 100.0f;                   // percent
@@ -256,6 +256,13 @@ private:
     bool twin = false, apart = false, differs = false;
 };
 
+// LFO 1 on a note of this age: nothing during the delay, then in over the attack.
+inline float lfoFade (float ms, float delayMs, float attackMs)
+{
+    if (delayMs >= 1.0f && ms < delayMs) return 0.0f;
+    return attackMs < 1.0f ? 1.0f : std::clamp (ms / attackMs - (delayMs < 1.0f ? 0.0f : delayMs / attackMs), 0.0f, 1.0f);
+}
+
 template <int N>
 class VoiceShaper
 {
@@ -338,7 +345,7 @@ public:
                 random = random * 1664525u + 1013904223u;
                 s.held = linked && v > 0 ? voices[0].held : (float) (random >> 16) / 32767.5f - 1.0f;
             }
-            const float fade = p.lfoDelayMs < 1.0f ? 1.0f : std::clamp (s.age / p.lfoDelayMs - 1.0f, 0.0f, 1.0f);
+            const float fade = lfoFade (s.age, p.lfoDelayMs, p.lfoAttackMs);
             const float raw = lfoValue (p.lfoShape, s.lfoPhase, s.held), lfo = raw * fade;
 
             s.pitch = s.note + s.glide + (float) (12 * p.octave + p.semitone) + p.fine * 0.01f + bend * (float) p.bendRange

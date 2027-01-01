@@ -30,7 +30,7 @@ public:
         melody.fill ({});
         rhythm.fill ({});
         noise = 0x1234;
-        snareClock = hatClock = 0;
+        snareClock = hatClock = 0.0f;
         snareNoise = hatNoise = 1.0f;
     }
 
@@ -54,6 +54,9 @@ public:
 
     // Not on the chip: moves drums that are already sounding.
     void setRhythmPitch (float hz) { for (int i : { bd, conga, sd }) rhythm[(size_t) i].increment = (float) (hz / nativeRate); }
+
+    // Not on the chip: the speed of the drums' noise, 1 being its own.
+    void setNoiseRate (float r) { noiseRate = std::clamp (r, 0.001f, 6.0f); }
 
     void write (int address, int data)
     {
@@ -129,8 +132,8 @@ public:
                 if (m.pins & (1 << p)) pins[p] += v;
         }
 
-        if (++snareClock >= 12) { snareClock = 0; snareNoise = nextNoise(); }
-        if (++hatClock >= 6)    { hatClock = 0;   hatNoise = nextNoise(); }
+        if ((snareClock += noiseRate) >= 12.0f) { snareClock -= 12.0f; snareNoise = nextNoise(); }
+        if ((hatClock += noiseRate) >= 6.0f)    { hatClock -= 6.0f;    hatNoise = nextNoise(); }
 
         const float tones[] = { rhythm[bd].step(), rhythm[conga].step() };
         const float snare = rhythm[sd].step();
@@ -258,7 +261,7 @@ private:
     std::array<Rhythm, 4> rhythm {};
     RhythmVoicing voicing;
     uint32_t noise = 0x1234;
-    int snareClock = 0, hatClock = 0;
+    float snareClock = 0.0f, hatClock = 0.0f, noiseRate = 1.0f;
     float snareNoise = 1.0f, hatNoise = 1.0f, dacScale = 64.0f;
 };
 } // namespace psr

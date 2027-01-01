@@ -658,6 +658,18 @@ static void drumEffects (const char* kit, typename Synth::Params base, const std
     check (audible && separate, std::string (kit) + ": each drum's effects change that drum only");
 }
 
+static void lfoOne()
+{
+    // LFO 1 waits for Delay and then fades in over Attack. With both the same it is what Delay alone used to do.
+    bool same = true, apart = true;
+    for (float ms = 0; ms < 2000; ms += 0.333f)
+    {
+        same = same && lfoFade (ms, 300, 300) == std::clamp (ms / 300.0f - 1.0f, 0.0f, 1.0f) && lfoFade (ms, 0, 0) == 1.0f;
+        apart = apart && std::abs (lfoFade (ms, 400, 1000) - std::clamp ((ms - 400) / 1000.0f, 0.0f, 1.0f)) < 1e-5f && std::abs (lfoFade (ms, 0, 500) - std::min (1.0f, ms / 500)) < 1e-5f && lfoFade (ms, 500, 0) == (ms < 500 ? 0.0f : 1.0f);
+    }
+    check (same && apart, "LFO 1's Delay and Attack");
+}
+
 static void designer()
 {
     using Pad = PadParams;
@@ -728,6 +740,87 @@ static void designer()
         check (peak (rig.run (0.05)) < 0.05f * body, "amp decay shortens a long sound");
         rig.run (0.5);
         check (rig.synth->padsAwake() == 0, "finished pads stop using the processor");
+    }
+    {
+        // Keyboard: every pad in the kit on every key, moved by its distance from the root. The same MIDI as a kit plays only the pads on that note.
+        const auto keys = [&] (auto edit) { return one ([&] (auto& p) { p.keyboard = true; p.pads[0].tune = 220; p.pads[0].click = 0; for (size_t i = 1; i < p.pads.size(); ++i) p.pads[i].on = false; edit (p); }); };
+        std::string heard;
+        bool tuned = true;
+        for (int engine = 0; engine < 3; ++engine)
+            for (int key : { 48, 60, 67, 84 })
+            {
+                Rig<DrumDesigner> rig (keys ([&] (auto& p) { auto& x = p.pads[0]; x.engine = engine; x.toneMs = 900; x.chipMs = 1500; x.feedback = 0; x.mod.level = 63; x.op.decay = x.op.release = 3; }));
+                rig.midi (0x90, key, 127);
+                rig.run (0.03);
+                const double want = 220 * std::exp2 ((key - 60) / 12.0), cents = 1200 * std::log2 (fundamental (rig.run (0.25), 48000, want) / want);
+                std::snprintf (text, sizeof text, " %.1f", cents);
+                heard += text;
+                tuned = tuned && std::abs (cents) < 8;
+            }
+        check (tuned, "keyboard: all engines on 4 keys, cents off:" + heard);
+
+        auto layered = keys ([] (auto& p) { for (size_t i = 0; i < 3; ++i) { p.pads[i].on = true; p.pads[i].note = 36 + (int) i; p.pads[i].choke = (int) i % 2; p.pads[i].toneMs = 900; } });
+        Rig<DrumDesigner> all (layered), alone (layered);
+        all.midi (0x90, 72, 127); all.run (0.05);
+        alone.synth->play (1, 1.0f); alone.run (0.05);
+        layered.keyboard = false;
+        Rig<DrumDesigner> kit (layered);
+        kit.midi (0x90, 37, 127); kit.run (0.05);
+        check (all.synth->padsAwake() == 3 && alone.synth->padsAwake() == 1 && kit.synth->padsAwake() == 1, "a key plays every pad in the kit, a pad's own button only that one, and a kit one pad per note");
+
+        // Noise and filters follow as far as they are asked to. Where half the power lies, by key:
+        const auto centre = [&] (int engine, int key, float noise, float filter, bool onAll = false)
+        {
+            Rig<DrumDesigner> rig (keys ([&] (auto& p)
+            {
+                auto& x = p.pads[0];
+                x.engine = engine; x.chipType = Pad::chipNoise; x.chipMs = 2000; x.toneLevel = 0; x.noiseLevel = 1; x.noiseMs = 2000; x.noiseClock = 3000; x.noiseTone = 200;
+                p.noiseFollow = noise; p.filterFollow = filter;
+                if (engine == Pad::digital || filter > 0 || onAll) { auto& s = onAll ? p.all : x.shape; s.filterType = ShapeParams::bandPass; s.cutoff = 1500; s.resonance = 0.8f; }
+                if (filter > 0 || onAll) x.noiseClock = 40000;
+            }));
+            rig.midi (0x90, key, 127);
+            const auto x = rig.run (0.5);
+            double weighted = 0, total = 0;
+            for (double hz = 100; hz < 16000; hz *= 1.03) { const double e = power (x, hz, 48000) * hz; total += e; weighted += e * std::log2 (hz); }
+            return weighted / total;
+        };
+        const double clock = centre (0, 72, 1, 0) - centre (0, 60, 1, 0), still = centre (0, 72, 0, 0) - centre (0, 60, 0, 0),
+                     cutoff = centre (0, 72, 0, 1) - centre (0, 60, 0, 1), half = centre (0, 72, 0, 0.5f) - centre (0, 60, 0, 0.5f), whole = centre (0, 72, 0, 1, true) - centre (0, 60, 0, 1, true);
+        std::snprintf (text, sizeof text, "an octave up moves noise by %.2f octaves (%.2f at 0 %%), a filter by %.2f (%.2f at 50 %%), All Pads' by %.2f", clock, still, cutoff, half, whole);
+        check (clock > 0.6 && std::abs (still) < 0.1 && std::abs (cutoff - 1) < 0.25 && std::abs (half - 0.5) < 0.2 && std::abs (whole - 1) < 0.25, text);
+
+        const auto digital = [&] (int key, float follow)
+        {
+            Rig<DrumDesigner> rig (keys ([&] (auto& p) { auto& x = p.pads[0]; x.engine = Pad::digital; x.chipType = Pad::chipNoise; x.chipMs = 2000; p.noiseFollow = follow; }));
+            rig.midi (0x90, key, 127);
+            const auto x = rig.run (0.3);
+            int crossings = 0;
+            for (size_t i = 1; i < x.size(); ++i) crossings += (x[i] >= 0) != (x[i - 1] >= 0);
+            return crossings;
+        };
+        const int root = digital (60, 1), low = digital (36, 1), fixed = digital (36, 0);
+        std::snprintf (text, sizeof text, "digital noise two octaves down: %d crossings, %d on the root, %d when it doesn't follow", low, root, fixed);
+        check (low < root / 2 && fixed == root, text);
+    }
+    {
+        // Release: off, a note's length makes no difference; on, letting go fades it, from any stage and on every engine.
+        const auto after = [&] (int engine, float releaseMs, bool letGo, float attackMs = 0.0f, bool ownButton = false)
+        {
+            Rig<DrumDesigner> rig (one ([&] (auto& p) { auto& x = p.pads[0]; x.engine = engine; x.tune = 200; x.toneMs = 2000; x.chipMs = 2000; x.op.decay = x.op.release = 2; x.releaseMs = releaseMs; x.attackMs = attackMs; }));
+            if (ownButton) rig.synth->play (0, 1.0f); else rig.midi (0x90, 36, 127);
+            rig.run (0.05);
+            rig.midi (0x80, 40, 0);                             // another key
+            rig.run (0.05);
+            if (letGo) rig.midi (0x90, 36, 0);
+            rig.run (0.1);
+            return rms (rig.run (0.05));
+        };
+        bool right = true;
+        for (int engine = 0; engine < 3; ++engine)
+            right = right && after (engine, Pad::maxDecayMs, true) == after (engine, Pad::maxDecayMs, false) && after (engine, 80, false) == after (engine, Pad::maxDecayMs, false)
+                 && after (engine, 80, true) < 0.02f * after (engine, 80, false) && after (engine, 80, true, 1000) < 0.02f * after (engine, 80, false, 1000) && after (engine, 80, true, 0, true) > 0.05f;
+        check (right, "a pad's Release fades it when its key is let go, and Off ignores the key");
     }
     {
         // All Pads: two tones driven together make sum and difference tones; driven one by one they don't. Each keeps its own tuning.
@@ -1004,7 +1097,7 @@ int main (int argc, char** argv)
     }
     if (wanted ("aliasing")) { mixEnvelope(); mixCoversEverything(); }
     if (wanted ("behaviour")) envelopeCurves();
-    if (wanted ("designer")) designer();
+    if (wanted ("designer")) { lfoOne(); designer(); }
     std::printf ("\n%d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

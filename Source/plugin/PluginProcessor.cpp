@@ -31,19 +31,27 @@ static juce::AudioProcessorValueTreeState::ParameterLayout createLayout (const I
     for (int pad = 0; pad < instrument.pads; ++pad)
         groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("pad" + juce::String (pad + 1), "Pad " + juce::String (pad + 1), " | "));
 
-    if (instrument.soundExtra > 0)                              // what came later goes last
+    for (auto& block : instrument.soundBlocks)                  // what came later goes last
         for (int pad = 0; pad <= instrument.pads; ++pad)
         {
             const auto name = pad < instrument.pads ? "Pad " + juce::String (pad + 1) : juce::String ("All Pads");
-            groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("modulation" + juce::String (pad + 1), name + " Modulation", " | "));
+            groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> (block.name.toLowerCase() + juce::String (pad + 1), name + " " + block.name, " | "));
         }
+    if (instrument.keyFirst > 0) groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> ("keyboard", "Keyboard", " | "));
+    const auto groupOf = [&] (int index)                        // or groups.size() for none
+    {
+        if (index < instrument.pads * instrument.padStride) return (size_t) (index / instrument.padStride);
+        if (instrument.keyFirst > 0 && index >= instrument.keyFirst) return groups.size() - 1;
+        for (int b = (int) instrument.soundBlocks.size(); --b >= 0;)
+            if (const auto& block = instrument.soundBlocks[(size_t) b]; index >= block.first)
+                return (size_t) (instrument.pads + b * (instrument.pads + 1) + std::min (instrument.pads, (index - block.first) / block.size));
+        return groups.size();
+    };
 
     for (size_t index = 0; index < instrument.params.size(); ++index)
     {
         const auto& d = instrument.params[index];
-        const size_t pads = (size_t) instrument.pads, extra = (size_t) instrument.extraFirst;
-        const size_t pad = pads == 0 ? 0 : instrument.soundExtra > 0 && index >= extra ? pads + std::min (pads, (index - extra) / (size_t) instrument.soundExtra)
-                         : index < pads * (size_t) instrument.padStride ? index / (size_t) instrument.padStride : groups.size();
+        const size_t pad = groupOf ((int) index);
         const auto add = [&] (std::unique_ptr<juce::RangedAudioParameter> p) { if (pad < groups.size()) groups[pad]->addChild (std::move (p)); else layout.add (std::move (p)); };
         const juce::ParameterID id { d.id, d.since };
         switch (d.kind)
@@ -101,6 +109,7 @@ void PsrProcessor::pullParameters()
 void PsrProcessor::prepareToPlay (double sampleRate, int)
 {
     pullParameters();
+    pressed = 0;
     instrument->prepare (sampleRate);
     output.rate = sampleRate;
 }
@@ -116,6 +125,8 @@ void PsrProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuf
     const int total = buffer.getNumSamples();
     keyboard.processNextMidiBuffer (midi, 0, total, true);
     pullParameters();
+    if (const int pads = pressed.exchange (0); pads != 0)
+        for (int pad = 0; pad < instrument->pads; ++pad) if ((pads >> pad) & 1) instrument->play (pad, 0.9f);
 
     auto* left = buffer.getWritePointer (0);
     auto* right = buffer.getWritePointer (1);
@@ -234,7 +245,10 @@ bool PsrProcessor::loadPatch (const juce::File& file)
     for (size_t i = 0; i < given.size(); ++i)
         if (const auto& d = instrument->params[i]; ! given[i] && d.from.isNotEmpty())
             if (const auto source = (size_t) instrument->indexOf (d.from); given[source])
+            {
                 patch.values[i] = juce::jlimit (d.min, d.max, patch.values[source] * d.fromScale + d.fromOffset);
+                given[i] = true;                                // others may take theirs from this one
+            }
     loadPatch (patch);
     return true;
 }
@@ -244,8 +258,9 @@ void PsrProcessor::nameSound (int pad, const juce::String& name) { state.state.s
 
 bool PsrProcessor::soundEdited (int pad) const 
 {
-    return edited (soundReference, instrument->soundParam (pad, 0), (size_t) instrument->soundSize)
-        || (instrument->soundExtra > 0 && edited (soundReference, instrument->soundParam (pad, instrument->soundSize), (size_t) instrument->soundExtra));
+    bool any = edited (soundReference, instrument->soundParam (pad, 0), (size_t) instrument->soundSize);
+    for (auto& b : instrument->soundBlocks) any = any || edited (soundReference, (size_t) (b.first + pad * b.size), (size_t) b.size);
+    return any;
 }
 
 Sound PsrProcessor::soundOn (int pad) const
@@ -290,6 +305,7 @@ std::optional<Sound> PsrProcessor::readSound (const juce::File& file) const
 
     Sound sound { {}, file.getFileNameWithoutExtension(), {} };
     std::map<juce::String, int> places;
+    std::set<int> given;
     for (int i = 0; i < instrument->soundLength(); ++i)
     {
         const auto& d = instrument->params[instrument->soundParam (0, i)];
@@ -301,8 +317,15 @@ std::optional<Sound> PsrProcessor::readSound (const juce::File& file) const
         {
             const auto& d = instrument->params[instrument->soundParam (0, place->second)];
             const float v = (float) e->getDoubleAttribute ("value");
-            if (std::isfinite (v)) sound.values[(size_t) place->second] = juce::jlimit (d.min, d.max, v);
+            if (std::isfinite (v)) { sound.values[(size_t) place->second] = juce::jlimit (d.min, d.max, v); given.insert (place->second); }
         }
+    for (auto& [id, i] : places)                                // parameters added since it was saved
+    {
+        const auto& from = instrument->params[instrument->soundParam (0, i)].from;
+        if (from.isEmpty() || given.count (i) > 0) continue;
+        if (const auto source = places.find (from.substring (Instrument::padPrefix (0).length())); source != places.end() && given.count (source->second) > 0)
+            sound.values[(size_t) i] = sound.values[(size_t) source->second];
+    }
     return sound;
 }
 
@@ -375,9 +398,7 @@ const char* PsrProcessor::padDecayId (int pad) const
 
 void PsrProcessor::playPad (int pad)
 {
-    const int note = juce::roundToInt (padValue (pad, "note"));
-    keyboard.noteOn (10, note, 0.9f);
-    keyboard.noteOff (10, note, 0.0f);
+    pressed.fetch_or (1 << pad);
 }
 
 void PsrProcessor::getStateInformation (juce::MemoryBlock& data)

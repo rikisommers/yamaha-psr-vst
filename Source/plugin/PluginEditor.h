@@ -60,10 +60,11 @@ private:
     juce::OwnedArray<juce::Component> columns, panels;
     const int contentWidth;
     int columnsHeight = 0, soundBarTop = 0, shownPanels = 0, shownPads = -1, shownLfos = 0;
+    bool shownKeys = false;                     // a kit played as one instrument
     float zoom = 1.0f;                          // as the user last sized it
     bool fitting = false;
     juce::Label soundTitle;
-    juce::TextButton previousSound { "<" }, nextSound { ">" }, sound, play { "Play" }, saveSoundButton { "Save Sound..." }, copy { "Copy" }, paste { "Paste" }, add { "Add Instrument..." }, remove { "Remove" };
+    juce::TextButton previousSound { "<" }, nextSound { ">" }, sound, play { "Play" }, saveSoundButton { "Save Sound..." }, copy { "Copy" }, paste { "Paste" }, add { "Add Instrument..." }, remove { "Remove" }, keyboardMode { "Keyboard Mode" };
     juce::Label emptyKit;
     Sound clipboard;
     juce::TextButton previous { "<" }, next { ">" }, patch, save { "Save..." }, init { "Init" };

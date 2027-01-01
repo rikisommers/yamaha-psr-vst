@@ -58,6 +58,9 @@ double chipSpeed (const ValueOf& v) { return v ("crushMix") > 0.0f ? v ("chipClo
 template <typename T, typename = void> struct hasLive : std::false_type {};
 template <typename T> struct hasLive<T, std::void_t<decltype (std::declval<const T&>().live (0))>> : std::true_type {};
 
+template <typename P, typename = void> struct hasFx : std::false_type {};           // effects for each drum
+template <typename P> struct hasFx<P, std::void_t<decltype (std::declval<P>().fx)>> : std::true_type {};
+
 template <typename Engine>
 class InstrumentFor : public Instrument
 {
@@ -69,6 +72,7 @@ public:
     void set (size_t i, float v) override { setters[i] (p, v); }
     void commit() override { engine.setParams (p); }
     void midi (juce::uint8 a, juce::uint8 b, juce::uint8 c) override { engine.midi (a, b, c); }
+    void play (int pad, float velocity) override { if constexpr (isKit) engine.play (pad, velocity); else juce::ignoreUnused (pad, velocity); }
     void render (float* l, float* r, int n) override { engine.render (l, r, n); }
 
     // A kit has one set of LFOs and effects for each pad, and one for all of them: 'pad' is then the number of pads.
@@ -297,6 +301,24 @@ public:
         return ids;
     }
 
+    // The time LFO 1 takes to fade in. Delay used to set that as well, so older patches take it from there.
+    // It came after all the other parameters, but sits beside Delay.
+    template <typename F> void addLfoAttack (const juce::String& pre, const juce::String& title, F shape)
+    {
+        auto& attack = number (pre + "lfoAttack", title + "LFO Attack", "Attack", 0, 3000, 400, " ms", SHAPE (lfoAttackMs), "How long the LFO takes to fade in, after Delay. Both start on every note");
+        attack.off = ParamDef::atMin;
+        attack.since = 12;
+        attack.from = pre + "lfoDelay";
+        for (auto& c : columns) for (auto& row : c.advanced) for (auto& panel : row)
+            if (const int at = panel.ids.indexOf (pre + "lfoDelay"); at >= 0) panel.ids.insert (at + 1, pre + "lfoAttack");
+    }
+    void addLfoAttack()                                         // for everything but a kit
+    {
+        addLfoAttack ({}, {}, [] (P& x) -> auto& { return x.shape; });
+        if constexpr (hasFx<P>::value)
+            for (auto& [id, title, drum] : drumEffects) addLfoAttack (id + "_", title + " ", [drum = drum] (P& x) -> auto& { return x.fx[(size_t) drum]; });
+    }
+
     template <typename F>
     juce::StringArray addAliasing (const juce::String& pre, const juce::String& title, F shape, const juce::String& chipName)
     {
@@ -505,10 +527,10 @@ public:
         return { title, lfoColour, ids, -1, [this, pre, pad, pitch = ids.contains (pre + "lfoPitch")] (const ValueOf& v)
         {
             const auto get = [&] (const char* id) { return v (pre + id); };
-            const float delay = get ("lfoDelay"), rate = get ("lfoRate"), filter = get ("lfoFilter"), level = get ("lfoAmp"), semitones = pitch ? get ("lfoPitch") : 0.0f, window = delay > 1000.0f ? 12.0f : 4.0f;
+            const float delay = get ("lfoDelay"), attack = get ("lfoAttack"), rate = get ("lfoRate"), filter = get ("lfoFilter"), level = get ("lfoAmp"), semitones = pitch ? get ("lfoPitch") : 0.0f, window = delay + attack > 2000.0f ? 12.0f : 4.0f;
             const int shape = juce::roundToInt (get ("lfoShape"));
             const bool filterOn = get ("filterType") > 0.5f;
-            const auto fade = [delay] (float ms) { return delay < 1.0f ? 1.0f : std::clamp (ms / delay - 1.0f, 0.0f, 1.0f); };       // as VoiceShaper does it
+            const auto fade = [delay, attack] (float ms) { return psr::lfoFade (ms, delay, attack); };
             EnvelopeView view;
             const int cycles = (int) std::ceil (window * rate), perCycle = juce::jmax (juce::jlimit (8, 64, 512 / cycles), (int) std::ceil (25.0f / rate));
             for (int i = 0; i <= cycles * perCycle; ++i)
@@ -523,14 +545,14 @@ public:
             if (filter > 0.0f) reaches.add (filterOn ? "filter " + plusMinus + juce::String (filter, 1) + " oct" : juce::String ("filter is off"));
             if (level > 0.0f) reaches.add ("level -" + juce::String (juce::roundToInt (level * 100.0f)) + " %");
             view.note = reaches.joinIntoString (", ");
-            view.why = reaches.isEmpty() ? (pitch ? "turn up Pitch, Filter or Level" : "turn up Filter or Level") : semitones <= 0.0f && level <= 0.0f && ! filterOn ? "set FILTER Type first" : "";
+            view.why = reaches.isEmpty() ? (pitch ? "turn up Pitch or Filter" : "turn up Filter or Level") : semitones <= 0.0f && level <= 0.0f && ! filterOn ? "set FILTER Type first" : "";
             view.amount = view.why.isEmpty() ? 1.0f : 0.0f;
             if constexpr (isKit)
                 if (engine.live (pad).awake())
                 {
                     const auto now = engine.live (pad).lfo1();
                     float at = now.ms * 0.001f;
-                    if (const float steady = delay * 0.002f; get ("lfoSync") < 0.5f) at = at < steady ? at : (std::ceil (steady * rate) + now.phase) / rate;
+                    if (const float steady = (delay + attack) * 0.001f; get ("lfoSync") < 0.5f) at = at < steady ? at : (std::ceil (steady * rate) + now.phase) / rate;
                     if (at > window) at -= std::ceil ((at - window) * rate) / rate;
                     view.dot = { std::clamp (at, 0.0f, window), 0.5f + 0.5f * fade (now.ms) * psr::lfoValue (shape, now.phase, now.held) };
                 }
@@ -634,6 +656,7 @@ public:
         const size_t first = params.size();
         const auto shape = [drum] (P& x) -> auto& { return x.fx[(size_t) drum]; };
         const auto own = [&id] (juce::StringArray ids) { for (auto& x : ids) x = id + "_" + x; return ids; };
+        drumEffects.push_back ({ id, title, drum });
         const auto filter = own (addFilter (id + "_", title + " ", shape, true)), lfo = own (addLfo (id + "_", title + " ", shape, false)), crusher = own (addCrusher (id + "_", title + " ", shape));
         for (size_t i = first; i < params.size(); ++i)
         {
@@ -687,6 +710,8 @@ public:
         return v;
     }
 
+    struct DrumEffects { juce::String id, title; int drum; };
+    std::vector<DrumEffects> drumEffects;
     P initial;
     size_t crushMix = 0;                                        // index of the Mix last added
 private:
@@ -758,6 +783,7 @@ std::unique_ptr<Instrument> makeYm2413()
     i->addLfoModules ({ "Modulator", "Carrier" }, { "mod", "car" });
     i->columns.back().main.insert (0, "");                      // keeps the master Level at the bottom, beside Mod Level
 
+    i->addLfoAttack();
     for (auto& voice : opllRom)
     {
         auto p = i->initial;
@@ -840,6 +866,7 @@ std::unique_ptr<Instrument> makeYm3806()
     i->addLfoModules ({ "1", "2", "3", "4" }, { "op1", "op2", "op3", "op4" }, true);
     i->columns.back().main.insert (0, "");                      // keeps the master Level beside the operators'
 
+    i->addLfoAttack();
     for (auto& voice : opqPresets) { auto p = i->initial; p.patch = voice.patch; i->patch (voice.name, p); }
     const auto variant = [&] (const char* name, size_t from, auto edit) { auto p = i->initial; p.patch = opqPresets[from].patch; edit (p); i->patch (name, p); };
     variant ("Alias: Underclocked Bell", 8, [] (P& p) { p.shape.chipClock = 25; p.shape.spread = 0.6f; });
@@ -909,6 +936,7 @@ std::unique_ptr<Instrument> makeRhythmic6()
 
     // The ten panel names are the real ones; which wave and envelope each used is inferred.
     struct Preset { const char* name; int wave, envelope; bool sustain; };
+    i->addLfoAttack();
     for (auto& x : { Preset { "Organ", 1, 3, false }, { "Music Box", 2, 0, false }, { "Oboe", 4, 1, false }, { "Guitar", 3, 0, false }, { "Trumpet", 0, 2, false },
                      { "Clarinet", 2, 1, false }, { "Violin", 0, 1, false }, { "Harpsichord", 4, 0, false }, { "Accordion", 1, 1, false }, { "Piano", 3, 2, true } })
     {
@@ -917,7 +945,7 @@ std::unique_ptr<Instrument> makeRhythmic6()
         i->patch (x.name, p);
     }
     const auto variant = [&] (const char* name, int wave, int envelope, auto edit) { auto p = i->initial; p.wave = wave; p.envelope = envelope; edit (p); i->patch (name, p); };
-    variant ("Alias: Raw Violin", 0, 1, [] (P& p) { p.shape.resampleMode = 2; p.shape.lfoPitch = 0.2f; p.shape.lfoDelayMs = 300; });
+    variant ("Alias: Raw Violin", 0, 1, [] (P& p) { p.shape.resampleMode = 2; p.shape.lfoPitch = 0.2f; p.shape.lfoDelayMs = p.shape.lfoAttackMs = 300; });
     variant ("Alias: Slow Clock Music Box", 2, 0, [] (P& p) { p.shape.chipClock = 12; p.shape.resampleMode = 2; });
     variant ("Alias: Dial-up Harpsichord", 4, 0, [] (P& p) { p.shape.crushRate = 6000; p.dacBits = 5; });
     variant ("Acid Toy", 0, 4, [] (P& p) { p.attackMs = 1; p.decayMs = 250; p.sustainLevel = 0.5f; p.releaseMs = 40; p.shape.voices = 1; p.shape.glideMs = 50; p.shape.filterType = S::lowPass24; p.shape.cutoff = 250; p.shape.resonance = 0.85f; p.shape.filterEnv = 4; p.shape.decayMs = 220; p.shape.octave = -1; });
@@ -984,6 +1012,7 @@ std::unique_ptr<Instrument> makeFmDrums()
     i->addDrumEffects ("LOW TOM", P::tomLowFx, "tomLow", "Low Tom", "tom");
     i->addDrumEffects ("HIGH TOM", P::tomHighFx, "tomHigh", "High Tom", "tom");
 
+    i->addLfoAttack();
     const auto variant = [&] (const char* name, auto edit) { auto p = i->initial; edit (p); i->patch (name, p); };
     variant ("YM2413 Kit", [] (P&) {});
     variant ("Tight Kit", [] (P& p) { p.kick.decay = 10; p.snare.decay = 10; p.snare.release = 10; p.cymbal.release = 8; p.kickTune = 3; });
@@ -1084,6 +1113,7 @@ std::unique_ptr<Instrument> makeRhythmicDrums()
     i->addDrumEffects ("LOW TOM", P::tomLowFx, "tomLow", "Low Tom", "toms");
     i->addDrumEffects ("HIGH TOM", P::tomHighFx, "tomHigh", "High Tom", "toms");
 
+    i->addLfoAttack();
     const auto variant = [&] (const char* name, auto edit) { auto p = i->initial; edit (p); i->patch (name, p); };
     variant ("Analog Kit", [] (P&) {});
     variant ("Digital Kit", [] (P& p) { p.analogLevel = -60; p.digitalLevel = 0; });
@@ -1121,6 +1151,7 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         pad.on = n < kitSize;
     }
 
+    const auto off = [] (float ms) { return ms >= Pad::maxDecayMs ? -1.0f : ms; };
     juce::StringArray filter, lfo, aliasing;
     for (int n = 0; n < numPads; ++n)
     {
@@ -1207,8 +1238,9 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         const auto own = [&pre] (juce::StringArray ids) { for (auto& id : ids) id = pre + id; return ids; };
         const juce::Colour padColour { 0xffd9d2c0 };
         i->columns.push_back ({ "PAD " + juce::String (n + 1), { pre + "engine", pre + "tune", "decay", pre + "level" }, {
-            { { "PITCH SWEEP", drumColour, own ({ "sweep", "sweepTime" }) }, { "AMP", pitchColour, own ({ "ampAttack", "ampHold", "ampDecay", "velocity" }), -1, [pre] (const ValueOf& v)
-            { const float decay = v (pre + "ampDecay"); return EnvelopeView { psr::holdCurve (v (pre + "ampAttack"), v (pre + "ampHold"), decay >= Pad::maxDecayMs ? -1.0f : decay) }; } }, { "PAD", padColour, own ({ "pan", "note", "choke" }) } },
+            { { "PITCH SWEEP", drumColour, own ({ "sweep", "sweepTime" }) }, { "AMP", pitchColour, own ({ "ampAttack", "ampHold", "ampDecay", "velocity" }), -1, [pre, off] (const ValueOf& v)
+            { const float decay = v (pre + "ampDecay"); return EnvelopeView { psr::holdCurve (v (pre + "ampAttack"), v (pre + "ampHold"), decay >= Pad::maxDecayMs ? -1.0f : decay, off (v (pre + "ampRelease"))) }; } },
+              { "PAD", padColour, own ({ "pan", "note", "choke" }), -1, {}, [pre] (const juce::String& id, const ValueOf& v) { return id == pre + "pan" || v ("keyMode") < 0.5f; } } },
             { { "ANALOG", drumColour, own ({ "tone", "toneDecay", "click", "noise", "noiseDecay", "noiseTone", "noiseClock", "bursts" }), Pad::analog },
               { "FM", fmColour, own (operators[0]), Pad::fm, i->drumGraph (pre + "op", pre + "chipClock") }, { "FM MODULATOR", fmColour, own (operators[1]), Pad::fm, i->drumGraph (pre + "mod", pre + "chipClock") },
               { "DIGITAL", dsgColour, own ({ "chipType", "chipDecay", "dacBits" }), Pad::digital } },
@@ -1234,7 +1266,7 @@ std::unique_ptr<Instrument> makeDrumDesigner()
     }
     // An envelope on the aliasing's Mix and up to three more LFOs, for each pad and for all of them.
     i->lfoCount = 3;
-    i->extraFirst = (int) i->params.size();
+    i->soundBlocks.push_back ({ "Modulation", (int) i->params.size() });
     for (int n = 0; n <= numPads; ++n)
     {
         const bool whole = n < numPads;
@@ -1253,8 +1285,31 @@ std::unique_ptr<Instrument> makeDrumDesigner()
             rows.push_back ({ i->lfoPanel (m, n) });
         }
         i->since (first, 11);
-        if (n == 0) i->soundExtra = (int) (i->params.size() - first);
+        if (n == 0) i->soundBlocks.back().size = (int) (i->params.size() - first);
     }
+    // What the key does: a release for each pad, and the whole kit as one instrument.
+    i->soundBlocks.push_back ({ "Envelope", (int) i->params.size() });
+    for (int n = 0; n <= numPads; ++n)
+    {
+        const bool whole = n < numPads;
+        const size_t first = i->params.size();
+        const auto pre = i->prefix (n), title = whole ? "P" + juce::String (n + 1) + " " : juce::String ("All Pads ");
+        i->addLfoAttack (pre, title, [n, whole] (P& p) -> auto& { return whole ? p.pads[(size_t) n].shape : p.all; });
+        if (! whole) break;
+        i->number (pre + "ampRelease", title + "Amp Release", "Release", 5, Pad::maxDecayMs, 300, " ms", [n] (P& p) -> auto& { return p.pads[(size_t) n].releaseMs; },
+                   "Fades the sound out once the key is let go. Off: it rings to its end, however short the note").off = ParamDef::atMax;
+        auto& ids = i->columns[(size_t) n].advanced[0][1].ids;
+        ids.insert (ids.indexOf (pre + "ampDecay") + 1, pre + "ampRelease");
+        i->since (first, 12);
+        if (n == 0) i->soundBlocks.back().size = (int) (i->params.size() - first);
+    }
+    i->keyFirst = (int) i->params.size();
+    i->choice ("keyMode", "Play Mode", "Mode", { "Kit", "Keyboard" }, [] (P& p) -> auto& { return p.keyboard; });
+    i->integer ("keyRoot", "Root Note", "Root", 0, 127, [] (P& p) -> auto& { return p.root; }, "The key that plays every pad as it is tuned. 60 is middle C");
+    i->number ("keyNoise", "Noise Follow", "Noise", 0, 1, 0.5f, "", [] (P& p) -> auto& { return p.noiseFollow; }, "How far the noise moves with the key, on Analog and Digital pads. 0 %: the same hiss on every key. 100 %: an octave for an octave. FM noise always moves with its tone").percent = true;
+    i->number ("keyFilter", "Filter Follow", "Filter", 0, 1, 0.5f, "", [] (P& p) -> auto& { return p.filterFollow; }, "How far every Cutoff moves with the key, All Pads' included. 0 %: not at all. 100 %: an octave for an octave").percent = true;
+    i->since ((size_t) i->keyFirst, 12);
+    i->keyPanel = PanelSpec { "KEYBOARD", pitchColour, { "keyRoot", "keyNoise", "keyFilter" } };
 
     // ---- Factory sounds
     const auto sound = [&] (const char* category, const char* name, auto edit)
@@ -1349,6 +1404,19 @@ std::unique_ptr<Instrument> makeDrumDesigner()
     kit ("Alias: Driven Together", { "Fat Kick", "FM Boom", "Long Snare", "Rim", "Hand Clap", "Toy Closed Hat", "Toy Open Hat", "FM Tom Low", "FM Tom Mid", "FM Tom High", "FM Cymbal", "Chip Conga" });
     for (auto& [id, v] : std::initializer_list<std::pair<const char*, float>> { { "all_overflow", (float) S::clip }, { "all_drive", 12.0f }, { "all_crushRate", 14000.0f }, { "all_crushBits", 8.0f }, { "kitLevel", -8.0f } })
         i->factory.back().values[(size_t) i->indexOf (id)] = v;
+
+    // ---- And a few to play across the keyboard: layers, tuned to sound right on the root note
+    const auto keys = [&] (const char* name, const juce::StringArray& names, std::initializer_list<std::pair<const char*, float>> changes)
+    {
+        kit (name, names);
+        auto& values = i->factory.back().values;
+        values[(size_t) i->indexOf ("keyMode")] = 1;
+        for (int n = names.size(); n < kitSize; ++n) values[(size_t) i->indexOf (Instrument::padPrefix (n) + Instrument::inKit)] = 0;
+        for (auto& [id, v] : changes) values[(size_t) i->indexOf (id)] = v;
+    };
+    keys ("Keys: Layered Clap", { "Hand Clap", "Toy Clap", "Stick" }, { { "p1_level", -6 }, { "p2_level", -12 }, { "p2_filterType", S::highPass }, { "p2_cutoff", 3000 }, { "p3_level", -16 }, { "p3_pan", 0 } });
+    keys ("Keys: Chip Mallet", { "FM Cowbell", "Chip Conga", "Stick" }, { { "p1_tune", 261.63f }, { "p2_tune", 261.63f }, { "p2_level", -10 }, { "p2_chipDecay", 260 }, { "p3_level", -18 }, { "p3_pan", 0 } });
+    keys ("Keys: Tom Bass", { "FM Boom", "Fat Kick" }, { { "p1_tune", 65.41f }, { "p2_tune", 65.41f }, { "p1_sweep", 7 }, { "p2_sweep", 7 }, { "p2_level", -8 }, { "p1_ampRelease", 120 }, { "p2_ampRelease", 120 } });
     return i;
 }
 } // namespace

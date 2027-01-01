@@ -48,7 +48,9 @@ public:
     juce::String soundName (int pad) const { return state.state.getProperty (soundProperty (pad), "Init").toString(); }
     bool soundEdited (int pad) const;
     juce::File soundFolder() const { return patchFolder().getChildFile ("Sounds"); }
-    void playPad (int pad);
+    void playPad (int pad);                         // as tuned, with any others on its note; in Keyboard mode by itself
+    bool keyboardMode() const { auto* v = state.getRawParameterValue ("keyMode"); return v != nullptr && v->load() > 0.5f; }
+    void setKeyboardMode (bool on) { setValue ((size_t) instrument->indexOf ("keyMode"), on ? 1.0f : 0.0f); }
     float padValue (int pad, const char* id) const;
     const char* padDecayId (int pad) const;         // the decay that matters most for what the pad is playing
     static constexpr const char* soundExtension = ".psrsound";
@@ -91,6 +93,7 @@ private:
     std::vector<float> currentValues() const;
 
     int removed = -1;
+    std::atomic<int> pressed { 0 };                 // pads to play in the next block, one bit each
     std::vector<std::atomic<float>*> values;
     std::vector<float> applied, reference, soundReference;     // as last loaded or saved: the whole patch, each pad's sound
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PsrProcessor)

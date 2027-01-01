@@ -65,6 +65,7 @@ public:
     virtual void set (size_t param, float value) = 0;               // takes effect at commit()
     virtual void commit() = 0;
     virtual void midi (juce::uint8, juce::uint8, juce::uint8) = 0;
+    virtual void play (int /*pad*/, float /*velocity*/) {}          // for kits: one pad, from the panel
     virtual void render (float* left, float* right, int numSamples) = 0;
 
     // Where a control is now if an envelope or LFO is moving it; and whether one ever could. Safe from the message thread.
@@ -81,11 +82,21 @@ public:
     // Pad kits: the parameters start with 'pads' equal blocks of padStride. The first soundSize of
     // a block make up a sound; the rest (note, choke, pan) belong to the pad's place in the kit.
     int pads = 0, padStride = 0, soundSize = 0;
-    // Parameters that sounds gained later come after all the others, soundExtra for each pad and then those for all pads,
-    // so that hosts keep the order of the older ones.
-    int soundExtra = 0, extraFirst = 0;
-    int soundLength() const { return soundSize + soundExtra; }
-    size_t soundParam (int pad, int i) const { return (size_t) (i < soundSize ? pad * padStride + i : extraFirst + pad * soundExtra + i - soundSize); }
+    // Parameters that sounds gained later come after all the others, in blocks: 'size' for each pad and then those for
+    // all pads, so that hosts keep the order of the older ones. From keyFirst on they are the kit's again.
+    struct SoundBlock { juce::String name; int first = 0, size = 0; };
+    std::vector<SoundBlock> soundBlocks;
+    int keyFirst = 0;
+    std::optional<PanelSpec> keyPanel;                   // shown beside the keys while a kit is played as one instrument
+    int soundLength() const { int n = soundSize; for (auto& b : soundBlocks) n += b.size; return n; }
+    size_t soundParam (int pad, int i) const
+    {
+        if (i < soundSize) return (size_t) (pad * padStride + i);
+        i -= soundSize;
+        for (auto& b : soundBlocks) { if (i < b.size) return (size_t) (b.first + pad * b.size + i); i -= b.size; }
+        jassertfalse;
+        return 0;
+    }
     std::vector<Sound> sounds;
     static constexpr const char* inKit = "on";           // the pad parameter that says whether it is part of the kit
     static int noteFor (const juce::String& soundName, const juce::String& category, const juce::Array<int>& taken);     // where General MIDI has it, if free

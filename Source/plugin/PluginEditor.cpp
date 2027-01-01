@@ -3,6 +3,7 @@
 namespace
 {
 const juce::Colour caseColour { 0xff1b1c1f }, panelColour { 0xff26282c }, lineColour { 0xff3c3f45 }, inkColour { 0xffe9e4d6 }, dimColour { 0xffa19d92 };
+constexpr int keyPanelWidth = 250;
 constexpr int headerHeight = 48, scopeHeight = 58, columnsTop = headerHeight + scopeHeight, rowHeight = 76, footerHeight = 70;
 constexpr int columnTitle = 24, labelHeight = 14, knobHeight = 56, menuHeight = 32, triggerHeight = 62, editHeight = 28, soundBarHeight = 38;
 
@@ -666,7 +667,7 @@ public:
                 cells[(size_t) spec.main.indexOf ("decay")] = make (Instrument::padPrefix (pad) + id, false);
                 resized();
             }
-            padButton->show (juce::MidiMessage::getMidiNoteName (juce::roundToInt (psr.padValue (pad, "note")), true, true, 3), psr.soundName (pad), isSelected);
+            padButton->show (psr.keyboardMode() ? juce::String ("All keys") : juce::MidiMessage::getMidiNoteName (juce::roundToInt (psr.padValue (pad, "note")), true, true, 3), psr.soundName (pad), isSelected);
         }
         const ValueOf value = [this] (const juce::String& id) { return psr.state.getRawParameterValue (id)->load(); };
         if (spec.role)
@@ -924,6 +925,13 @@ PsrEditor::PsrEditor (PsrProcessor& p)
         content.addAndMakeVisible (keys);
     }
 
+    if (instrument.keyPanel)
+    {
+        keys.setAvailableRange (24, 108);
+        keys.setKeyWidth ((float) (contentWidth - 20 - keyPanelWidth) / 50.0f);         // 50 white keys
+        content.addChildComponent (keys);
+    }
+
     setResizable (true, true);
     rebuildAdvanced();
     timerCallback();
@@ -988,6 +996,7 @@ void PsrEditor::timerCallback()
         paste.setEnabled (shownPads != 0 && ! clipboard.values.empty());
         add.setEnabled (shownPads != (1 << pads) - 1);
     }
+    if (kit && psr.keyboardMode() != shownKeys) rebuildAdvanced();
     if (psr.editing && panelsNow() != shownPanels) rebuildAdvanced();
     for (int i = 0; i < columns.size(); ++i)
         static_cast<Column*> (columns[i])->refresh ((i == psr.selected && kit) || (i == psr.editedColumn() && psr.editing), i == psr.editedColumn() && psr.editing);
@@ -1087,6 +1096,16 @@ void PsrEditor::rebuildAdvanced()
         keys.setBounds (10, y + 4, contentWidth - 20, footerHeight - 8);
         y += footerHeight - 6;
     }
+    shownKeys = psr.keyboardMode();
+    if (instrument.keyPanel) { keys.setVisible (shownKeys); keyboardMode.setToggleState (shownKeys, juce::dontSendNotification); }
+    if (shownKeys)
+    {
+        auto* panel = panels.add (new Panel (psr, *instrument.keyPanel));
+        content.addAndMakeVisible (panel);
+        panel->setBounds (8, y, keyPanelWidth, rowHeight);
+        keys.setBounds (8 + keyPanelWidth + 4, y + 3, contentWidth - 20 - keyPanelWidth, rowHeight - 6);
+        y += rowHeight;
+    }
     content.setSize (contentWidth, y + 6);
     fitWindow();
 }
@@ -1106,6 +1125,11 @@ void PsrEditor::addSoundBar()
     saveSoundButton.setBounds (bar.removeFromLeft (120).reduced (2, 0));
     copy.setBounds (bar.removeFromLeft (70).reduced (2, 0));
     paste.setBounds (bar.removeFromLeft (70).reduced (2, 0));
+    keyboardMode.setBounds (bar.withTrimmedRight (240).withSizeKeepingCentre (124, bar.getHeight()).reduced (2, 0));
+    keyboardMode.setTitle ("Keyboard Mode");
+    keyboardMode.setTooltip ("Play the whole kit as one instrument: every pad sounds on every key, higher or lower. Off: each pad has its own note");
+    keyboardMode.setColour (juce::TextButton::buttonOnColourId, psr.instrument->accent);
+    keyboardMode.onClick = [this] { psr.setKeyboardMode (! psr.keyboardMode()); timerCallback(); };
     previousSound.setTitle ("Previous sound");
     nextSound.setTitle ("Next sound");
     play.setTriggeredOnMouseDown (true);
@@ -1136,7 +1160,7 @@ void PsrEditor::addSoundBar()
     copy.onClick = [this] { clipboard = psr.soundOn (psr.selected); paste.setEnabled (true); };
     paste.onClick = [this] { psr.loadSound (psr.selected, clipboard); psr.playPad (psr.selected); timerCallback(); };
     content.addAndMakeVisible (soundTitle);
-    for (auto* b : { &previousSound, &sound, &nextSound, &play, &saveSoundButton, &copy, &paste, &add, &remove }) content.addAndMakeVisible (b);
+    for (auto* b : { &previousSound, &sound, &nextSound, &play, &saveSoundButton, &copy, &paste, &keyboardMode, &add, &remove }) content.addAndMakeVisible (b);
 }
 
 juce::Array<juce::File> PsrEditor::userPatches() const

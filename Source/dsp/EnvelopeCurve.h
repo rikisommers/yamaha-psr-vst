@@ -53,15 +53,18 @@ inline EnvelopeCurve timedCurve (float attackMs, float decayMs, float sustain, f
     return c;
 }
 
-// A Drum Designer pad's amp envelope. A negative decay means it never fades.
-inline EnvelopeCurve holdCurve (float attackMs, float holdMs, float decayMs)
+// A Drum Designer pad's amp envelope. A negative decay means it never fades, and a negative release that it ignores the key.
+inline EnvelopeCurve holdCurve (float attackMs, float holdMs, float decayMs, float releaseMs = -1.0f)
 {
     EnvelopeCurve c;
     c.add (0, attackMs < 0.1f ? 1.0f : 0.0f);
     c.add (attackMs * 0.001f, 1);
     c.add (c.end() + holdMs * 0.001f, 1);
     if (decayMs < 0.0f) c.add (c.end() + std::max (0.2f, c.end()), 1);
-    else                c.approach (0, decayMs, decayMs * 0.0013f);
+    else                c.approach (0, decayMs, decayMs * (releaseMs < 0.0f ? 0.0013f : 0.0002f));       // let go on the way down
+    if (releaseMs < 0.0f) return c;
+    c.keyUp = c.end();
+    c.approach (0, releaseMs, releaseMs * 0.0013f);
     return c;
 }
 

@@ -373,8 +373,9 @@ static void test (InstrumentId id, const juce::File& output)
         for (auto& mainId : column.main) if (mainId.isNotEmpty() && mainId != "decay") shown.add (mainId);
         for (auto& row : column.advanced) for (auto& panel : row) shown.addArray (panel.ids);
     }
+    if (instrument.keyPanel) shown.addArray (instrument.keyPanel->ids);
     int switches = 0;                                           // "in the kit" is set by Add and Remove instead
-    for (auto& d : instrument.params) if ((instrument.pads > 0 && d.id.endsWith ("_on")) || (d.id.contains ("lfo") && d.id.endsWith ("On"))) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
+    for (auto& d : instrument.params) if (d.id == "keyMode" || (instrument.pads > 0 && d.id.endsWith ("_on")) || (d.id.contains ("lfo") && d.id.endsWith ("On"))) ++switches; else if (! shown.contains (d.id)) { complete = false; std::cout << "      not on the panel: " << d.id << std::endl; }
     check (complete && shown.size() + switches == (int) instrument.params.size(), "every parameter is on the panel once");
 
     {
@@ -579,6 +580,59 @@ static void test (InstrumentId id, const juce::File& output)
         juce::AudioProcessor::copyXmlToBinary (*state, block);
         b.setStateInformation (block.getData(), (int) block.getSize());
         check (carried (b), "and so does an older project");
+    }
+
+    // LFO 1's Attack: what was saved before there was one keeps its sound, by taking it from Delay.
+    {
+        PsrProcessor q (id), r (id);
+        bool right = true;
+        const auto put = [] (PsrProcessor& x, const juce::String& param, float v) { auto* y = x.state.getParameter (param); y->setValueNotifyingHost (y->convertTo0to1 (v)); };
+        int count = 0;
+        juce::String one;
+        for (auto& d : instrument.params) if (d.id.endsWith ("lfoDelay")) { put (q, d.id, 300.0f + 10.0f * (float) count++); if (! d.id.startsWith ("all_")) one = d.id; }
+        const juce::TemporaryFile old (PsrProcessor::patchExtension), oldSound (PsrProcessor::soundExtension);
+        const auto strip = [&] (juce::XmlElement& xml) { for (auto* e = xml.getFirstChildElement(); e != nullptr;) { auto* following = e->getNextElement(); if (e->getStringAttribute ("id").endsWith ("lfoAttack")) xml.removeChildElement (e, true); e = following; } };
+        const auto carried = [&]
+        {
+            int n = 0;
+            for (auto& d : instrument.params) if (d.id.endsWith ("lfoDelay")) { const float want = 300.0f + 10.0f * (float) n++, got = r.state.getRawParameterValue (d.id.replace ("lfoDelay", "lfoAttack"))->load(); right = right && std::abs (got - want) < 0.1f; }
+        };
+        q.savePatch (old.getFile());
+        auto xml = juce::parseXML (old.getFile()); strip (*xml); xml->writeTo (old.getFile());
+        right = right && r.loadPatch (old.getFile()); carried();
+        r.loadPatch (instrument.factory.front());
+        juce::MemoryBlock block;
+        q.getStateInformation (block);
+        auto state = juce::AudioProcessor::getXmlFromBinary (block.getData(), (int) block.getSize()); strip (*state); juce::AudioProcessor::copyXmlToBinary (*state, block);
+        r.setStateInformation (block.getData(), (int) block.getSize()); carried();
+        if (instrument.pads > 0)
+        {
+            q.saveSound (2, oldSound.getFile());
+            xml = juce::parseXML (oldSound.getFile()); strip (*xml); xml->writeTo (oldSound.getFile());
+            right = right && r.loadSound (4, oldSound.getFile()) && std::abs (r.padValue (4, "lfoAttack") - q.padValue (2, "lfoDelay")) < 0.1f;
+        }
+        check (right && count > 0, juce::String (count) + " LFO 1 Attack(s) come from Delay in older patches, projects and sounds");
+    }
+
+    // A kit as one instrument, from the plugin's side.
+    if (instrument.keyPanel)
+    {
+        p.newKit();
+        for (auto& s : instrument.sounds) if (s.name == "Hand Clap" || s.name == "Rim" || s.name == "FM Cowbell") p.addPad (s);
+        const auto key = [&] (int note) { silence(); juce::MidiBuffer m; m.addEvent (juce::MidiMessage::noteOn (1, note, 0.9f), 0); return run (m, 8); };
+        const float before = key (72);
+        p.setKeyboardMode (true);
+        bool everywhere = true;
+        for (int note = 24; note <= 108; note += 7) everywhere = everywhere && key (note) > 0.05f;
+        silence();
+        p.playPad (1);
+        const bool button = run ({}, 8) > 0.05f;
+        const juce::TemporaryFile file (PsrProcessor::patchExtension);
+        PsrProcessor q (id);
+        const bool saved = p.savePatch (file.getFile()) && q.loadPatch (file.getFile()) && q.keyboardMode();
+        q.loadPatch (instrument.factory.front());
+        check (before == 0.0f && everywhere && button && saved && ! q.keyboardMode(), "Keyboard Mode plays the kit on every key, and is part of the kit");
+        silence();
     }
 
     // Building a kit: from nothing, adding, removing, putting back.
@@ -883,6 +937,22 @@ static void test (InstrumentId id, const juce::File& output)
             for (auto& [param, v] : busy) set (pre + param, instrument.params[(size_t) instrument.indexOf (pre + param)].initial);
         }
         press ("Edit ALL PADS");
+        for (auto& f : instrument.factory) if (f.name == "Keys: Layered Clap") p.loadPatch (f);
+        wait();
+        const auto proportion = [&] { return editor->getHeight() * 1000 / editor->getWidth(); };
+        const int tall = proportion();
+        const bool shown = visible (*editor, "Root Note") && visible (*editor, "Filter Follow") && find (*editor, "Keyboard Mode")->getToggleState();
+        press ("Edit PAD 1");
+        const bool needless = visible (*editor, "P1 Note") || visible (*editor, "P1 Choke Group") || ! visible (*editor, "P1 Pan") || ! visible (*editor, "P1 Amp Release");
+        run (notes (true), 2);
+        snapshot ("-keyboard");
+        press ("Edit PAD 1");
+        press ("Keyboard Mode");
+        const bool gone = ! p.keyboardMode() && ! visible (*editor, "Root Note") && proportion() < tall;
+        press ("Edit PAD 1"); wait();
+        const bool back = visible (*editor, "P1 Note");
+        press ("Edit PAD 1");
+        check (shown && ! needless && gone && back, "Keyboard Mode shows the keys and their settings, and hides each pad's note");
         p.loadPatch (instrument.factory.front());
         wait();
     }

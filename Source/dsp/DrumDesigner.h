@@ -470,6 +470,15 @@ public:
         float noiseFollow = 1.0f, filterFollow = 1.0f;          // how much of Tune, and of the key's distance from the note, they move by
         ShapeParams shape = PadParams::startingShape();
     };
+    // With the keyboard split, each of 'count' groups has an equal number of whole octaves, and plays as tuned in the middle of them.
+    struct Zone { int first, last, root; };
+    static constexpr Zone zoneOf (int index, int count)
+    {
+        const int octaves = 10 / count, first = index * octaves * 12;
+        return { first, index == count - 1 ? 127 : first + octaves * 12 - 1, first + octaves / 2 * 12 };
+    }
+    static constexpr int split = numGroups + 1;                 // as keyGroup
+
     struct Params
     {
         std::array<PadParams, numPads> pads;
@@ -478,7 +487,7 @@ public:
         float level = 0.0f;                                     // dB, after those
         bool repeat = false;                                    // keys above and below the kit's notes play it again, whole octaves away
         bool keyboard = false;                                  // one instrument on every key: every pad in the kit, or one group
-        int keyGroup = 0;                                       // which; 0 = the whole kit, at its own pitch on the root. A group has its own note for that
+        int keyGroup = 0;                                       // which; 0 = the whole kit, at its own pitch on the root. A group has its own note for that. Or 'split'
         int root = 60;
         float noiseFollow = 1.0f, filterFollow = 1.0f;          // how much of the key's distance from the root they move by
     };
@@ -523,9 +532,20 @@ public:
         std::array<DrumPad::Key, numGroups> keys;
         int mask = 0;
         float shift = 0.0f;
+        int count = 0, zone = 0;
+        for (int g = 0; g < numGroups; ++g) count += (grouped >> g) & 1;
         for (size_t g = 0; g < numGroups; ++g)
         {
             const auto& group = params.groups[g];
+            if (params.keyboard && params.keyGroup == split)
+            {
+                groupPlays[g] = false;
+                if (((grouped >> g) & 1) == 0) continue;
+                const auto z = zoneOf (zone++, count);
+                groupPlays[g] = note >= z.first && note <= z.last;
+                keys[g] = follow (group, note, (float) (note - z.root));
+                continue;
+            }
             const bool pitched = params.keyboard ? params.keyGroup == (int) g + 1 : group.across && note >= group.low && note <= group.high;
             keys[g] = follow (group, note, pitched ? (float) (note - group.note) : 0.0f);
             groupPlays[g] = pitched || (! params.keyboard && place == group.note);
@@ -557,7 +577,7 @@ public:
     void playGroup (int group, float velocity)
     {
         int mask = 0;
-        for (int i = 0; i < numPads; ++i) if (params.pads[(size_t) i].group == group + 1) mask |= 1 << i;
+        for (int i = 0; i < numPads; ++i) if (group < 0 || params.pads[(size_t) i].group == group + 1) mask |= 1 << i;      // or the whole kit
         strike (mask, velocity, {}, {}, 0.0f, ! params.keyboard);
     }
 

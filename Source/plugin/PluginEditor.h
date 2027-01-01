@@ -81,6 +81,9 @@ private:
     juce::OwnedArray<juce::Component> columns, panels;
     const int contentWidth;
     int columnsHeight = 0, soundBarTop = 0, shownPanels = 0, shownPads = -1, shownLfos = 0, shownPlays = -1;
+    juce::String shownZones;                    // over the keys
+    juce::String zonesNow() const;
+    void choosePlays (int group);               // for the keyboard: -1 for the whole kit, a group, or all of them side by side
     std::vector<int> shownOrder;                // of the columns
     struct TypedNote { int key, channel, note; };
     std::vector<TypedNote> typed;               // that are held down

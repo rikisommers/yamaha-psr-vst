@@ -335,7 +335,21 @@ public:
         attack.from = pre + "lfoDelay";
         showAfter (pre + "lfoDelay", pre + "lfoAttack");
     }
-    void addLfoAttack()                                         // for everything but a kit
+    // And how much of it there is, likewise.
+    template <typename F> void addLfoAmount (const juce::String& pre, const juce::String& title, F shape)
+    {
+        auto& amount = number (pre + "lfoAmount", title + "LFO Amount", "Amount", 0, 1, 0.5f, "", SHAPE (lfoAmount), "How large the whole LFO is. Pitch, Filter and Level say how far it takes each of them at 100 %");
+        amount.percent = true;
+        amount.since = 15;
+        showAfter (pre + "lfoRate", pre + "lfoAmount");
+    }
+    void addLfoAmount()                                         // for everything but a kit
+    {
+        addLfoAmount ({}, {}, [] (P& x) -> auto& { return x.shape; });
+        if constexpr (hasFx<P>::value)
+            for (auto& [id, title, drum] : drumEffects) addLfoAmount (id + "_", title + " ", [drum = drum] (P& x) -> auto& { return x.fx[(size_t) drum]; });
+    }
+    void addLfoAttack()
     {
         addLfoAttack ({}, {}, [] (P& x) -> auto& { return x.shape; });
         if constexpr (hasFx<P>::value)
@@ -591,25 +605,35 @@ public:
         return { title, lfoColour, ids, -1, [this, pre, pad, pitch = ids.contains (pre + "lfoPitch")] (const ValueOf& v)
         {
             const auto get = [&] (const char* id) { return v (pre + id); };
+            const float amount = get ("lfoAmount");
             const float delay = get ("lfoDelay"), attack = get ("lfoAttack"), rate = get ("lfoRate"), filter = get ("lfoFilter"), level = get ("lfoAmp"), semitones = pitch ? get ("lfoPitch") : 0.0f, window = delay + attack > 2000.0f ? 12.0f : 4.0f;
             const int shape = juce::roundToInt (get ("lfoShape"));
             const bool filterOn = get ("filterType") > 0.5f;
             const auto fade = [delay, attack] (float ms) { return psr::lfoFade (ms, delay, attack); };
+            // As tall as the largest of what it does; the whole height while it has none, to show the shape.
+            const auto turned = [&] (const char* id, float x)
+            {
+                const auto& d = def (id);
+                const float full = d.max - d.min;
+                return d.kind != ParamDef::number || x <= d.min ? 0.0f : std::pow ((x - d.min) / full, std::log (0.5f) / std::log ((d.mid - d.min) / full));
+            };
+            const float most = std::max ({ pitch ? turned ("lfoPitch", semitones) : 0.0f, filterOn ? turned ("lfoFilter", filter) : 0.0f, turned ("lfoAmp", level) });
+            const float tall = most * amount > 0.0f ? std::clamp (most * amount, 0.06f, 1.0f) : 1.0f;
             EnvelopeView view;
-            const int cycles = (int) std::ceil (window * rate), perCycle = juce::jmax (juce::jlimit (8, 64, 512 / cycles), (int) std::ceil (25.0f / rate));
+            const int cycles = (int) std::ceil (window * rate), perCycle = (juce::jmax (juce::jlimit (8, 64, 512 / cycles), (int) std::ceil (25.0f / rate)) + 3) / 4 * 4;      // so that peaks aren't missed
             for (int i = 0; i <= cycles * perCycle; ++i)
             {
                 const float seconds = (float) i / ((float) perCycle * rate), step = std::sin ((float) (i / perCycle + 1) * 12.9898f) * 43758.547f;
-                view.curve.add (std::min (seconds, window), 0.5f + 0.5f * fade (seconds * 1000.0f) * psr::lfoValue (shape, (float) (i % perCycle) / (float) perCycle, 2.0f * (step - std::floor (step)) - 1.0f));
+                view.curve.add (std::min (seconds, window), 0.5f + 0.5f * tall * fade (seconds * 1000.0f) * psr::lfoValue (shape, (float) (i % perCycle) / (float) perCycle, 2.0f * (step - std::floor (step)) - 1.0f));
                 if (seconds >= window) break;
             }
             juce::StringArray reaches;
             const auto plusMinus = juce::String::fromUTF8 ("\xc2\xb1");
-            if (semitones > 0.0f) reaches.add (plusMinus + juce::String (semitones, 1) + " st");
-            if (filter > 0.0f) reaches.add (filterOn ? "filter " + plusMinus + juce::String (filter, 1) + " oct" : juce::String ("filter is off"));
-            if (level > 0.0f) reaches.add ("level -" + juce::String (juce::roundToInt (level * 100.0f)) + " %");
+            if (semitones > 0.0f) reaches.add (plusMinus + juce::String (semitones * amount, 1) + " st");
+            if (filter > 0.0f) reaches.add (filterOn ? "filter " + plusMinus + juce::String (filter * amount, 1) + " oct" : juce::String ("filter is off"));
+            if (level > 0.0f) reaches.add ("level -" + juce::String (juce::roundToInt (level * amount * 100.0f)) + " %");
             view.note = reaches.joinIntoString (", ");
-            view.why = reaches.isEmpty() ? (pitch ? "turn up Pitch or Filter" : "turn up Filter or Level") : semitones <= 0.0f && level <= 0.0f && ! filterOn ? "set FILTER Type first" : "";
+            view.why = reaches.isEmpty() ? (pitch ? "turn up Pitch or Filter" : "turn up Filter or Level") : semitones <= 0.0f && level <= 0.0f && ! filterOn ? "set FILTER Type first" : amount <= 0.0f ? "turn up Amount" : "";
             view.amount = view.why.isEmpty() ? 1.0f : 0.0f;
             if constexpr (isKit)
                 if (engine.live (pad).awake())
@@ -618,7 +642,7 @@ public:
                     float at = now.ms * 0.001f;
                     if (const float steady = (delay + attack) * 0.001f; get ("lfoSync") < 0.5f) at = at < steady ? at : (std::ceil (steady * rate) + now.phase) / rate;
                     if (at > window) at -= std::ceil ((at - window) * rate) / rate;
-                    view.dot = { std::clamp (at, 0.0f, window), 0.5f + 0.5f * fade (now.ms) * psr::lfoValue (shape, now.phase, now.held) };
+                    view.dot = { std::clamp (at, 0.0f, window), 0.5f + 0.5f * tall * fade (now.ms) * psr::lfoValue (shape, now.phase, now.held) };
                 }
             return view;
         } };
@@ -645,16 +669,16 @@ public:
         const float low = o.target == L::clock ? 0.05f : 0.0f, high = o.target == L::clock ? 2.0f : 1.0f;
         const auto reachAliasing = [&] (float add, float fade = 1.0f) { return std::clamp (o.target == L::mix && o.goesOneWay() ? base * (1.0f - fade * std::max (0.0f, o.amount) + fade * add) : base + direction * fade * add, low, high) / high; };
 
-        // Anything else: where the knob goes. A pitch has the whole height to itself, however small the movement.
+        // Anything else: where the knob goes. A pitch has no knob to move along: its height is Amount.
         const auto knob = knobFor (o);
         const bool depths = movesDepths (o), oneWay = o.goesOneWay(), driven = amountMoves (n, v);
-        const float semitones = std::abs (o.semitones());
+        const float semitones = std::abs (o.semitones()), tall = o.amount == 0.0f ? 1.0f : std::clamp (std::abs (o.amount), 0.06f, 1.0f);
         const auto valueAt = [&] (float change) { return movedValue (knob, v (knob), change); };
         const auto reachOther = [&] (float change)
         {
             if (o.movesPitch())
             {
-                const float x = change / (semitones > 0.0f ? semitones : 24.0f);
+                const float x = tall * change / (semitones > 0.0f ? semitones : 24.0f);
                 return std::clamp (! oneWay ? 0.5f + 0.5f * x : o.amount < 0.0f ? 1.0f + x : x, 0.0f, 1.0f);
             }
             if (depths) return std::clamp (0.5f + 0.5f * change, 0.0f, 1.0f);
@@ -670,7 +694,7 @@ public:
         const bool moves = std::abs (reach (to) - reach (from)) > 1e-4f;
         EnvelopeView view;
         if (delay > 0.0f) view.curve.add (0, reach (0, 0));
-        const int cycles = (int) std::ceil ((window - delay) * o.rate), perCycle = juce::jmax (juce::jlimit (8, 64, 512 / cycles), (int) std::ceil (25.0f / o.rate));
+        const int cycles = (int) std::ceil ((window - delay) * o.rate), perCycle = (juce::jmax (juce::jlimit (8, 64, 512 / cycles), (int) std::ceil (25.0f / o.rate)) + 3) / 4 * 4;      // so that peaks aren't missed
         for (int i = 0; i <= cycles * perCycle; ++i)
         {
             const float phase = (float) (i % perCycle) / (float) perCycle, seconds = delay + (float) i / ((float) perCycle * o.rate);
@@ -685,7 +709,7 @@ public:
             const auto idle = [&]                               // why moving another LFO does nothing
             {
                 if (o.module != L::otherLfo) return false;
-                if (o.lfo == 0) return (has ("lfoPitch") ? v ("lfoPitch") : 0.0f) + v ("lfoFilter") + v ("lfoAmp") <= 0.0f;
+                if (o.lfo == 0) return ((has ("lfoPitch") ? v ("lfoPitch") : 0.0f) + v ("lfoFilter") + v ("lfoAmp")) * v ("lfoAmount") <= 0.0f;
                 return v (lfoId (o.lfo - 1) + "On") > 0.5f && o.lfoTarget == L::lfoSpeed && v (lfoId (o.lfo - 1) + "Amount") == 0.0f && ! amountMoves ((size_t) o.lfo - 1, v);
             };
             view.why = o.module == L::source && knob.isEmpty() ? "this drum has none" : drumEffectOff (knob, v).isNotEmpty() ? drumEffectOff (knob, v) : o.amount == 0.0f && ! driven ? "turn up Amount" : o.module == L::otherLfo && o.lfo > 0 && v (lfoId (o.lfo - 1) + "On") < 0.5f ? "add " + other + " first" : idle() ? "turn up " + other : o.module == L::filter && v ("filterType") < 0.5f ? "turn on the filter"
@@ -776,7 +800,7 @@ public:
         if (! isDrums) main.add ("voices");
         while (main.size() < 3) main.insert (0, "");
         main.add ("level");
-        RowSpec last { isDrums ? drumLfoPanel ("LFO", lfo, {}) : PanelSpec { "LFO 1", lfoColour, lfo }, { "OUTPUT", outColour, output } };
+        RowSpec last { drumLfoPanel (isDrums ? "LFO" : "LFO 1", lfo, {}), { "OUTPUT", outColour, output } };
         std::vector<RowSpec> advanced { { filterPanel ("FILTER", filter) }, last, { { "ALIASING", aliasColour, aliasing } } };
         if (! extra.empty()) advanced.insert (advanced.begin(), extra);
         columns.push_back ({ isDrums ? "ALL DRUMS" : "MASTER", main, advanced });
@@ -864,6 +888,7 @@ std::unique_ptr<Instrument> makeYm2413()
 
     i->addLfoAttack();
     i->addAliasOneWay();
+    i->addLfoAmount();
     for (auto& voice : opllRom)
     {
         auto p = i->initial;
@@ -948,6 +973,7 @@ std::unique_ptr<Instrument> makeYm3806()
 
     i->addLfoAttack();
     i->addAliasOneWay();
+    i->addLfoAmount();
     for (auto& voice : opqPresets) { auto p = i->initial; p.patch = voice.patch; i->patch (voice.name, p); }
     const auto variant = [&] (const char* name, size_t from, auto edit) { auto p = i->initial; p.patch = opqPresets[from].patch; edit (p); i->patch (name, p); };
     variant ("Alias: Underclocked Bell", 8, [] (P& p) { p.shape.chipClock = 25; p.shape.spread = 0.6f; });
@@ -1019,6 +1045,7 @@ std::unique_ptr<Instrument> makeRhythmic6()
     struct Preset { const char* name; int wave, envelope; bool sustain; };
     i->addLfoAttack();
     i->addAliasOneWay();
+    i->addLfoAmount();
     for (auto& x : { Preset { "Organ", 1, 3, false }, { "Music Box", 2, 0, false }, { "Oboe", 4, 1, false }, { "Guitar", 3, 0, false }, { "Trumpet", 0, 2, false },
                      { "Clarinet", 2, 1, false }, { "Violin", 0, 1, false }, { "Harpsichord", 4, 0, false }, { "Accordion", 1, 1, false }, { "Piano", 3, 2, true } })
     {
@@ -1107,6 +1134,7 @@ std::unique_ptr<Instrument> makeFmDrums()
         i->addDrumLfos ({ "Kick", "Kick Mod", "Snare", "Low Tom", "Mid Tom", "High Tom", "Hat", "Cymbal" },
                         { "Tune", "Level", "Multiple", "Attack", "Decay", "Sustain", "Release", "Feedback", "Cutoff", "Resonance", "Crush Rate", "Bits", "Drive", "Crush Mix" }, std::move (knobs));
     }
+    i->addLfoAmount();
     const auto variant = [&] (const char* name, auto edit) { auto p = i->initial; edit (p); i->patch (name, p); };
     variant ("YM2413 Kit", [] (P&) {});
     variant ("Tight Kit", [] (P& p) { p.kick.decay = 10; p.snare.decay = 10; p.snare.release = 10; p.cymbal.release = 8; p.kickTune = 3; });
@@ -1221,6 +1249,7 @@ std::unique_ptr<Instrument> makeRhythmicDrums()
         i->addDrumLfos ({ "Kick", "Snare", "Low Tom", "Mid Tom", "High Tom", "Hats" },
                         { "Tune", "Decay", "Level", "Sweep", "Sweep Time", "Click", "Noise", "Body", "Tone", "Open Decay", "Digital Tune", "Digital Decay", "Digital Open", "Cutoff", "Resonance", "Crush Rate", "Bits", "Drive", "Crush Mix" }, std::move (knobs));
     }
+    i->addLfoAmount();
     const auto variant = [&] (const char* name, auto edit) { auto p = i->initial; edit (p); i->patch (name, p); };
     variant ("Analog Kit", [] (P&) {});
     variant ("Digital Kit", [] (P& p) { p.analogLevel = -60; p.digitalLevel = 0; });
@@ -1444,7 +1473,7 @@ std::unique_ptr<Instrument> makeDrumDesigner()
             i->choice (Instrument::padPrefix (n) + "group", "P" + juce::String (n + 1) + " Group", "Group", { "None", "A", "B", "C", "D" }, [n] (P& p) -> auto& { return p.pads[(size_t) n].group; });
         i->toggle ("kitRepeat", "Repeat Kit", "Repeat", [] (P& p) -> auto& { return p.repeat; }, "In Kit mode, keys above and below the kit's notes play it again, whole octaves away, so it can be played from any octave");
         i->columns[numPads].advanced[0].push_back ({ "KIT", drumColour, { "kitRepeat" }, -1, {}, [] (const juce::String&, const ValueOf& v) { return v ("keyMode") < 0.5f; } });
-        i->choice ("keyGroup", "Keyboard Plays", "Plays", { "Whole Kit", "Group A", "Group B", "Group C", "Group D" }, [] (P& p) -> auto& { return p.keyGroup; });
+        i->choice ("keyGroup", "Keyboard Plays", "Plays", { "Whole Kit", "Group A", "Group B", "Group C", "Group D", "Split Groups" }, [] (P& p) -> auto& { return p.keyGroup; });
         i->since (first, 14);
     }
     for (int g = 0; g < DrumDesigner::numGroups; ++g)
@@ -1492,6 +1521,12 @@ std::unique_ptr<Instrument> makeDrumDesigner()
         i->since (first, 14);
         i->groupKeyPanels.push_back ({ "KEYBOARD", pitchColour, { pre + "note", pre + "keyNoise", pre + "keyFilter" } });
     }
+    i->soundBlocks.push_back ({ "LFO 1 Amount", (int) i->params.size(), 1 });
+    for (int n = 0; n <= numPads; ++n)
+        i->addLfoAmount (i->prefix (n), n < numPads ? "P" + juce::String (n + 1) + " " : juce::String ("All Pads "), [n] (P& p) -> auto& { return n < numPads ? p.pads[(size_t) n].shape : p.all; });
+    i->sections.push_back ({ "Group LFO 1 Amount", (int) i->params.size() });
+    for (int g = 0; g < DrumDesigner::numGroups; ++g)
+        i->addLfoAmount (Instrument::groupPrefix (g), "Group " + juce::String::charToString ((juce::juce_wchar) ('A' + g)) + " ", [g] (P& p) -> auto& { return p.groups[(size_t) g].shape; });
     i->keyPanel = PanelSpec { "KEYBOARD", pitchColour, { "keyRoot", "keyNoise", "keyFilter" } };
 
     // ---- Factory sounds

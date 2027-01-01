@@ -83,6 +83,10 @@ public:
     void setGroupName (int group, const juce::String& name);
     int keyboardPlays() const { return instrument->groups == 0 ? -1 : juce::roundToInt (state.getRawParameterValue ("keyGroup")->load()) - 1; }
     void setKeyboardPlays (int group) { setValue ((size_t) instrument->indexOf ("keyGroup"), (float) group + 1.0f); }
+    int splitGroups() const { return instrument->groups; }      // as what the keyboard plays: each group has octaves of its own
+    struct KeyZone { int group, first, last, root; };
+    std::vector<KeyZone> keyZones() const;
+    bool wholeChosen = false;                       // on the keys, rather than just never having chosen
     void playGroup (int group) { pressed.fetch_or (1 << (instrument->pads + 1 + group)); }                                      // or -1 for the whole kit
     bool saveGroup (int group, const juce::File&);
     juce::String loadGroup (const juce::File&, int& group);     // onto free pads; returns what went wrong, or nothing

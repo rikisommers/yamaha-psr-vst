@@ -30,6 +30,7 @@ struct ShapeParams
     enum LfoShape { triangle, sine, saw, ramp, square, random };
     int lfoShape = triangle;
     float lfoRate = 5.5f, lfoDelayMs = 0.0f, lfoAttackMs = 0.0f, lfoPitch = 0.0f, lfoFilter = 0.0f, lfoAmp = 0.0f;            // semitones, octaves, 0-1
+    float lfoAmount = 1.0f;                     // of all three
     bool lfoSync = true;
     // Aliasing
     float chipClock = 100.0f;                   // percent
@@ -359,11 +360,11 @@ public:
                 s.held = linked && v > 0 ? voices[0].held : (float) (random >> 16) / 32767.5f - 1.0f;
             }
             const float fade = lfoFade (s.age, p.lfoDelayMs, p.lfoAttackMs);
-            const float raw = lfoValue (p.lfoShape, s.lfoPhase, s.held), lfo = raw * fade;
+            const float raw = lfoValue (p.lfoShape, s.lfoPhase, s.held), lfo = raw * fade * p.lfoAmount;
 
             s.pitch = s.note + s.glide + (float) (12 * p.octave + p.semitone) + p.fine * 0.01f + bend * (float) p.bendRange
                     + s.pitchEnv * p.pitchEnv + lfo * p.lfoPitch + raw * wheel * 0.5f + p.pitchMoved;
-            s.ampTarget = (1.0f - fade * p.lfoAmp * (0.5f - 0.5f * raw)) * lost;
+            s.ampTarget = (1.0f - fade * p.lfoAmount * p.lfoAmp * (0.5f - 0.5f * raw)) * lost;
 
             const float octaves = p.filterEnv * s.env + p.keyTrack * (s.note - 60.0f) / 12.0f
                                 + p.filterVelocity * (s.velocity - 1.0f) + lfo * p.lfoFilter;

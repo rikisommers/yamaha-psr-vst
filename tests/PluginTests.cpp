@@ -1,6 +1,7 @@
 // Drives each plugin without a host:  PluginTests [instrument 0-5] [output directory]
 // With a directory, saves an editor screenshot and a WAV auditioning every factory patch.
 #include "../Source/plugin/PluginEditor.h"
+#include "../Source/dsp/DrumDesigner.h"
 #include <iostream>
 
 static int failures = 0;
@@ -921,6 +922,21 @@ static void test (InstrumentId id, const juce::File& output)
         const auto clapOnly = hear (60);
         p.setKeyboardPlays (1);
         check (clapOnly != hear (60) && peak (clapOnly) > 0.01f, "and the chosen group is the one that plays");
+        // Both of them, each with half the octaves.
+        p.setKeyboardPlays (p.splitGroups());
+        const auto zones = p.keyZones();
+        const int lower = crossings (hear (84)), upper = crossings (hear (96));
+        check (zones.size() == 2 && zones[0].first == 0 && zones[0].last == 59 && zones[1].first == 60 && zones[1].last == 127 && zones[1].root == 84
+               && std::abs (lower - low) <= 1 && std::abs (upper - 2 * lower) <= 2 && hear (59) != hear (60) && peak (hear (24)) > 0.01f, "Split Groups gives each group its own octaves, as tuned in the middle of them");
+        bool whole = true;
+        for (int count = 1; count <= 4; ++count)
+            for (int n = 0, next = 0; n < count; ++n)
+            {
+                const auto z = psr::DrumDesigner::zoneOf (n, count);
+                whole = whole && z.first == next && z.root >= z.first && z.root <= z.last && (n < count - 1 || z.last == 127);
+                next = z.last + 1;
+            }
+        check (whole, "the split has no gaps, for one to four groups");
         p.setKeyboardMode (false); p.setKeyboardPlays (-1);
         set ("g2_across", 1); set ("g2_low", 60); set ("g2_high", 84);
         const int from = crossings (hear (60)), to = crossings (hear (72));
@@ -953,6 +969,49 @@ static void test (InstrumentId id, const juce::File& output)
         p.ungroup (0);
         check (p.padsIn (0) == 0 && hear (note (clap)) == clapBefore, "ungrouped pads are as they were");
         silence();
+    }
+
+    // The graph of LFO 1 is as tall as its amount.
+    for (auto& column : instrument.columns) for (auto& row : column.advanced) for (auto& panel : row)
+    {
+        const juce::String pre = instrument.pads > 0 ? "p1_" : "";
+        if (! panel.graph || ! panel.ids.contains (pre + "lfoFilter")) continue;
+        PsrProcessor fresh (id);
+        const auto put = [&] (const juce::String& param, float v) { auto* x = fresh.state.getParameter (pre + param); x->setValueNotifyingHost (x->convertTo0to1 (v)); };
+        const auto height = [&] { float low = 1, high = 0; for (auto& q : panel.graph ([&] (const juce::String& param) { return fresh.state.getRawParameterValue (param)->load(); }).curve.points) { low = juce::jmin (low, q.level); high = juce::jmax (high, q.level); } return high - low; };
+        if (instrument.indexOf (pre + "lfoPitch") >= 0) put ("lfoPitch", 0);
+        put ("lfoFilter", 0); put ("lfoDelay", 0); put ("lfoAttack", 0); put ("lfoAmp", 0.25f);
+        const float quarter = height();
+        put ("lfoAmp", 1);
+        const float full = height();
+        put ("lfoAmount", 0.5f);
+        const float halved = height();
+        check (std::abs (quarter - 0.25f) < 0.03f && full > 0.95f && std::abs (halved - 0.5f) < 0.03f, "LFO 1's graph is as tall as its amount: " + juce::String (quarter, 2) + " and " + juce::String (full, 2));
+    }
+
+    // LFO 1's Amount scales all that it does, and starts at 100 %.
+    for (const juce::String pre : { juce::String (instrument.pads > 0 ? "p1_" : ""), juce::String (instrument.pads > 0 ? "all_" : ""), juce::String (instrument.groups > 0 ? "g1_" : "") })
+    {
+        const auto hear = [&] (float amount, float depth)
+        {
+            PsrProcessor fresh (id);
+            if (instrument.pads > 0) { fresh.newKit(); fresh.addPad (*std::find_if (instrument.sounds.begin(), instrument.sounds.end(), [] (auto& s) { return s.name == "FM Boom"; })); fresh.setGroup (0, 0); }
+            fresh.prepareToPlay (48000, 512);
+            const auto put = [&] (const juce::String& param, float v) { auto* x = fresh.state.getParameter (pre + param); x->setValueNotifyingHost (x->convertTo0to1 (v)); };
+            put ("lfoRate", 9); put ("lfoDelay", 0); put ("lfoAttack", 0); put ("lfoAmp", depth); put ("lfoFilter", 0);
+            if (instrument.indexOf (pre + "lfoPitch") >= 0) put ("lfoPitch", depth * 4);
+            if (amount >= 0.0f) put ("lfoAmount", amount);
+            std::vector<float> sound;
+            juce::AudioBuffer<float> block (2, 512);
+            juce::MidiBuffer midi;
+            midi.addEvent (juce::MidiMessage::noteOn (instrument.isDrums ? 10 : 1, instrument.isDrums ? 36 : 60, 0.9f), 0);
+            for (int b = 0; b < 30; ++b) { fresh.processBlock (block, midi); midi.clear(); sound.insert (sound.end(), block.getReadPointer (0), block.getReadPointer (0) + 512); }
+            return sound;
+        };
+        const auto apart = [] (const std::vector<float>& a, const std::vector<float>& b) { float most = 0; for (size_t i = 0; i < a.size(); ++i) most = juce::jmax (most, std::abs (a[i] - b[i])); return most; };
+        const auto full = hear (-1, 0.8f), none = hear (1, 0), half = hear (1, 0.4f);
+        check (apart (full, none) > 0.01f && apart (hear (1, 0.8f), full) == 0.0f && apart (hear (0, 0.8f), none) < 1e-4f && apart (hear (0.5f, 0.8f), half) < 1e-2f * apart (full, none), pre + "LFO 1's Amount scales it: none at 0 %, half at 50 %, as before at 100 %");
+        if (instrument.pads == 0) break;
     }
 
     // Undo: each thing done by hand is one step, and automation is left alone.
@@ -1304,11 +1363,21 @@ static void test (InstrumentId id, const juce::File& output)
         press ("Edit Big Clap");
         check (edits && lfo && ! p.editing, "a group has its own column, Edit and LFOs");
         const bool keyed = press ("Keyboard Mode") && p.keyboardPlays() == 0 && reading (*editor, "Big Clap") != nullptr;
-        const bool stepped = press ("Next group") && p.keyboardPlays() == 1 && press ("Next group") && p.keyboardPlays() == -1 && press ("Previous group") && p.keyboardPlays() == 1;
+        const bool stepped = press ("Next group") && p.keyboardPlays() == 1 && press ("Next group") && p.keyboardPlays() == p.splitGroups() && press ("Next group") && p.keyboardPlays() == -1 && press ("Previous group") && p.keyboardPlays() == p.splitGroups();
+        snapshot ("-group-split");
+        const bool tweaked = press ("Edit Big Clap") && p.keyboardPlays() == p.splitGroups() && press ("Edit Big Clap");
+        p.setKeyboardPlays (1); wait();
         snapshot ("-group-keyboard");
         press ("Keyboard Mode");
+        p.setKeyboardPlays (-1); p.groupSelected = false; p.wholeChosen = false; wait();
+        press ("Keyboard Mode");
+        const bool splits = p.keyboardPlays() == p.splitGroups();
+        press ("Keyboard Mode");
+        p.setKeyboardPlays (-1); wait();
+        check (tweaked && splits, "Keyboard Mode splits the keys between groups, and editing one keeps the split");
         check (keyed && stepped && ! p.keyboardMode(), "in Keyboard Mode a group selector takes the pad selector's place");
         const auto columns = p.shownColumns().size();
+        p.groupSelected = true; p.selectedGroup = 1; wait();
         const bool folds = press ("Hide the pads of Bass") && p.shownColumns().size() == columns - 2 && press ("Show the pads of Bass") && p.shownColumns().size() == columns;
         if (auto* b = reading (*editor, "Ungroup")) b->onClick();
         wait();

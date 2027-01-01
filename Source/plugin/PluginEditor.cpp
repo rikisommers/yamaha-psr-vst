@@ -643,6 +643,30 @@ private:
     std::array<ColumnSpec::Role, 4> roles {};
 };
 
+// Whose keys are whose, over a split keyboard. A notch marks the key that plays a group as it is tuned.
+class ZoneStrip : public juce::Component
+{
+public:
+    struct Zone { juce::Rectangle<float> area; float root; juce::String name; juce::Colour colour; };
+    explicit ZoneStrip (std::vector<Zone> z) : zones (std::move (z)) { setTitle ("Groups on the keyboard"); setInterceptsMouseClicks (false, false); }
+    void paint (juce::Graphics& g) override
+    {
+        g.setFont (font (11.0f, true));
+        for (auto& z : zones)
+        {
+            g.setColour (z.colour);
+            g.fillRoundedRectangle (z.area.reduced (1.0f, 0.0f), 3.0f);
+            g.setColour (caseColour);
+            g.drawText (z.name, z.area.withTrimmedLeft (6.0f), juce::Justification::centredLeft, true);
+            juce::Path notch;
+            notch.addTriangle (z.root - 4.0f, z.area.getBottom() - 6.0f, z.root + 4.0f, z.area.getBottom() - 6.0f, z.root, z.area.getBottom());
+            g.fillPath (notch);
+        }
+    }
+private:
+    const std::vector<Zone> zones;
+};
+
 // An arrow that turns back, or its mirror image.
 class UndoButton : public juce::Button
 {
@@ -760,7 +784,7 @@ public:
                 resized();
             }
             const int in = psr.groupOf (pad), plays = psr.keyboardPlays();
-            padButton->show (psr.keyboardMode() ? (plays < 0 || plays == in ? "All keys" : "Silent") : in >= 0 ? "Layer" : noteName (psr.padValue (pad, "note")), psr.soundName (pad), isSelected);
+            padButton->show (psr.keyboardMode() ? (plays < 0 || plays == in ? "All keys" : plays == psr.splitGroups() && in >= 0 ? "Layer" : "Silent") : in >= 0 ? "Layer" : noteName (psr.padValue (pad, "note")), psr.soundName (pad), isSelected);
             if (in != member) { member = in; repaint(); }
         }
         if (group >= 0)
@@ -768,7 +792,9 @@ public:
             const auto get = [this] (const char* id) { return psr.state.getRawParameterValue (Instrument::groupPrefix (group) + id)->load(); };
             const int plays = psr.keyboardPlays();
             const auto name = psr.groupName (group);
-            padButton->show (psr.keyboardMode() ? (plays < 0 || plays == group ? "All keys" : "Silent") : noteName (get ("note")) + (get ("across") > 0.5f ? " +" : ""), name, isSelected);
+            juce::String range;
+            if (psr.keyboardMode() && plays == psr.splitGroups()) for (auto& z : psr.keyZones()) if (z.group == group) range = noteName ((float) z.first) + " - " + noteName ((float) z.last);
+            padButton->show (range.isNotEmpty() ? range : psr.keyboardMode() ? (plays < 0 || plays == group ? "All keys" : "Silent") : noteName (get ("note")) + (get ("across") > 0.5f ? " +" : ""), name, isSelected);
             const bool folded = ((psr.foldedGroups >> group) & 1) != 0;
             fold.setButtonText (folded ? "+" : "-");
             fold.setTitle ((folded ? "Show the pads of " : "Hide the pads of ") + name);
@@ -1091,7 +1117,7 @@ bool PsrEditor::keyPressed (const juce::KeyPress& press)
     }
     if (mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) return false;
     const auto key = juce::CharacterFunctions::toLowerCase ((juce::juce_wchar) press.getKeyCode());
-    if (key == '[' || key == ']') { releaseKeys (true); psr.octave = juce::jlimit (-3, 3, psr.octave + (key == ']' ? 1 : -1)); return true; }
+    if (key == '[' || key == ']') { releaseKeys (true); psr.octave = juce::jlimit (-4, 5, psr.octave + (key == ']' ? 1 : -1)); return true; }
     int at = lower.indexOfChar (key);
     if (at < 0) { at = upper.indexOfChar (key); if (at < 0) return false; at += 12; }
     for (auto& t : typed) if (t.key == (int) key) return true;  // repeating
@@ -1229,14 +1255,15 @@ void PsrEditor::timerCallback()
     }
     if (kit && psr.shownColumns() != shownOrder) layoutColumns();
     if (kit && psr.keyboardMode() && ! shownKeys) psr.groupSelected = true;             // also when a kit brings it
-    if (kit && (psr.keyboardMode() != shownKeys || (shownKeys && psr.keyboardPlays() != shownPlays))) rebuildAdvanced();
+    if (kit && (psr.keyboardMode() != shownKeys || (shownKeys && (psr.keyboardPlays() != shownPlays || zonesNow() != shownZones)))) rebuildAdvanced();
     if (psr.editing && panelsNow() != shownPanels) rebuildAdvanced();
     for (int i = 0; i < columns.size(); ++i)
         static_cast<Column*> (columns[i])->refresh (kit && (groupBar() ? (i == psr.instrument->pads + 1 + barGroup()) || (barGroup() < 0 && i == psr.instrument->pads) : i == psr.selected) || (i == psr.editedColumn() && psr.editing), i == psr.editedColumn() && psr.editing);
     if (psr.editing && lfosNow() != shownLfos) rebuildAdvanced();
     if (! kit) return;
     const bool grouped = groupBar();
-    const int group = barGroup();
+    const bool split = grouped && psr.keyboardMode() && barGroup() == psr.splitGroups();
+    const int group = split ? -1 : barGroup();
     showColumn (! grouped ? psr.selected : group >= 0 ? psr.instrument->pads + 1 + group : -1);
     groupButton.setVisible (! grouped);
     saveSoundButton.setButtonText (grouped ? "Save Group..." : "Save Sound...");
@@ -1244,7 +1271,7 @@ void PsrEditor::timerCallback()
     paste.setButtonText (grouped ? "Ungroup" : "Paste");
     previousSound.setTitle (grouped ? "Previous group" : "Previous sound");
     nextSound.setTitle (grouped ? "Next group" : "Next sound");
-    sound.setTooltip (! grouped ? "Choose a sound for this pad. Its note, choke group and pan stay as they are" : psr.keyboardMode() ? "Choose what the keyboard plays: the whole kit or one group" : "Choose a group");
+    sound.setTooltip (! grouped ? "Choose a sound for this pad. Its note, choke group and pan stay as they are" : psr.keyboardMode() ? "Choose what the keyboard plays: the whole kit, one group, or all groups side by side" : "Choose a group");
     saveSoundButton.setTooltip (grouped ? "Save the group with its pads, to add to any kit" : "Save this pad's sound on its own, to use on any pad in any kit");
     copy.setTooltip (grouped ? "Name the group. Double-clicking its title does the same" : "Copy this pad's sound");
     paste.setTooltip (grouped ? "Make its pads separate again" : "Replace this pad's sound with the copied one");
@@ -1256,7 +1283,7 @@ void PsrEditor::timerCallback()
     if (grouped)
     {
         soundTitle.setText (psr.keyboardMode() ? "Keys play" : "Group", juce::dontSendNotification);
-        sound.setButtonText (group < 0 ? juce::String ("Whole Kit") : psr.groupName (group));
+        sound.setButtonText (split ? juce::String ("Split Groups") : group < 0 ? juce::String ("Whole Kit") : psr.groupName (group));
         return;
     }
     groupButton.setButtonText (psr.groupOf (psr.selected) < 0 ? "Group..." : "In " + psr.groupName (psr.groupOf (psr.selected)));
@@ -1364,10 +1391,30 @@ void PsrEditor::rebuildAdvanced()
     if (shownKeys)
     {
         shownPlays = psr.keyboardPlays();
+        shownZones = zonesNow();
+        const bool split = shownPlays == psr.splitGroups();     // all the keys there are, and no settings but each group's own
+        keys.setAvailableRange (split ? 0 : 24, split ? 127 : 108);
+        keys.setKeyWidth (split ? (float) (contentWidth - 22) / 75.0f : (float) (contentWidth - 20 - keyPanelWidth) / 50.0f);
+        if (split)
+        {
+            keys.setBounds (10, y + 18, contentWidth - 20, rowHeight - 21);
+            std::vector<ZoneStrip::Zone> zones;
+            for (auto& z : psr.keyZones())
+            {
+                const auto first = keys.getRectangleForKey (z.first), last = keys.getRectangleForKey (z.last);
+                zones.push_back ({ { first.getX(), 0.0f, last.getRight() - first.getX(), 14.0f }, keys.getRectangleForKey (z.root).getCentreX(), psr.groupName (z.group), groupColours[z.group] });
+            }
+            auto* names = panels.add (new ZoneStrip (std::move (zones)));
+            content.addAndMakeVisible (names);
+            names->setBounds (10, y + 3, contentWidth - 20, 14);
+        }
+        else
+        {
         auto* panel = panels.add (new Panel (psr, shownPlays < 0 ? *instrument.keyPanel : instrument.groupKeyPanels[(size_t) shownPlays]));
         content.addAndMakeVisible (panel);
         panel->setBounds (8, y, keyPanelWidth, rowHeight);
         keys.setBounds (8 + keyPanelWidth + 4, y + 3, contentWidth - 20 - keyPanelWidth, rowHeight - 6);
+        }
         y += rowHeight;
     }
     content.setSize (contentWidth, y + 6);
@@ -1401,8 +1448,10 @@ void PsrEditor::addSoundBar()
         const int group = psr.groupSelected ? psr.selectedGroup : -1;
         psr.setKeyboardMode (! psr.keyboardMode());
         if (psr.keyboardMode() && group >= 0) psr.setKeyboardPlays (group);                 // the one that was selected
+        else if (psr.keyboardMode() && psr.keyboardPlays() < 0 && ! psr.wholeChosen && psr.keyZones().size() > 1) psr.setKeyboardPlays (psr.splitGroups());
         psr.groupSelected = psr.keyboardMode() || psr.keyboardPlays() >= 0;                  // the group selector takes the pad's place
-        if (! psr.keyboardMode() && psr.keyboardPlays() >= 0) psr.selectedGroup = psr.keyboardPlays();
+        if (! psr.keyboardMode() && psr.keyboardPlays() == psr.splitGroups()) psr.groupSelected = false;
+        else if (! psr.keyboardMode() && psr.keyboardPlays() >= 0) psr.selectedGroup = psr.keyboardPlays();
         timerCallback();
     };
     previousSound.setTitle ("Previous sound");
@@ -1426,7 +1475,7 @@ void PsrEditor::addSoundBar()
     sound.onClick = [this] { showSoundMenu(); };
     previousSound.onClick = [this] { if (groupBar()) stepGroup (-1); else stepSound (-1); };
     nextSound.onClick = [this] { if (groupBar()) stepGroup (1); else stepSound (1); };
-    play.onClick = [this] { if (! groupBar()) psr.playPad (psr.selected); else psr.playGroup (barGroup()); };
+    play.onClick = [this] { if (! groupBar()) psr.playPad (psr.selected); else psr.playGroup (barGroup() == psr.splitGroups() ? -1 : barGroup()); };
     saveSoundButton.onClick = [this] { if (groupBar()) saveGroup (barGroup()); else saveSound(); };
     copy.onClick = [this] { if (groupBar()) { renameGroup (barGroup()); return; } clipboard = psr.soundOn (psr.selected); paste.setEnabled (true); };
     paste.onClick = [this] { if (groupBar()) { psr.ungroup (barGroup()); timerCallback(); return; } psr.loadSound (psr.selected, clipboard); psr.playPad (psr.selected); timerCallback(); };
@@ -1456,8 +1505,24 @@ void PsrEditor::selectGroup (int group)
 {
     psr.groupSelected = true;
     if (group >= 0) psr.selectedGroup = group;
-    if (psr.keyboardMode() && psr.keyboardPlays() != group) psr.setKeyboardPlays (group);
+    if (psr.keyboardMode() && psr.keyboardPlays() != psr.splitGroups()) choosePlays (group);          // a split one has them all
     timerCallback();
+}
+
+void PsrEditor::choosePlays (int group)
+{
+    psr.wholeChosen = group < 0;
+    psr.groupSelected = true;
+    if (group >= 0 && group < psr.splitGroups()) psr.selectedGroup = group;
+    if (psr.keyboardPlays() != group) psr.setKeyboardPlays (group);
+    timerCallback();
+}
+
+juce::String PsrEditor::zonesNow() const
+{
+    juce::String text;
+    if (psr.keyboardPlays() == psr.splitGroups()) for (auto& z : psr.keyZones()) text << z.group << ":" << psr.groupName (z.group) << "\n";
+    return text;
 }
 
 void PsrEditor::stepGroup (int delta)
@@ -1465,9 +1530,11 @@ void PsrEditor::stepGroup (int delta)
     std::vector<int> there;
     if (psr.keyboardMode()) there.push_back (-1);
     for (int g = 0; g < psr.instrument->groups; ++g) if (psr.padsIn (g) != 0) there.push_back (g);
+    if (psr.keyboardMode() && there.size() > 2) there.push_back (psr.splitGroups());
     if (there.empty()) return;
     const int count = (int) there.size(), at = (int) (std::find (there.begin(), there.end(), barGroup()) - there.begin());
-    selectGroup (there[(size_t) ((at + delta + count) % count)]);
+    const int to = there[(size_t) ((at + delta + count) % count)];
+    if (psr.keyboardMode()) choosePlays (to); else selectGroup (to);
 }
 
 void PsrEditor::showGroupMenu()
@@ -1511,9 +1578,10 @@ void PsrEditor::showSoundMenu()
     juce::PopupMenu menu;
     if (groupBar())
     {
-        if (psr.keyboardMode()) menu.addItem ("Whole Kit", true, barGroup() < 0, [this] { selectGroup (-1); });
+        if (psr.keyboardMode()) menu.addItem ("Whole Kit", true, barGroup() < 0, [this] { choosePlays (-1); });
         for (int g = 0; g < psr.instrument->groups; ++g)
-            if (psr.padsIn (g) != 0) menu.addItem (psr.groupName (g), true, barGroup() == g, [this, g] { selectGroup (g); });
+            if (psr.padsIn (g) != 0) menu.addItem (psr.groupName (g), true, barGroup() == g, [this, g] { if (psr.keyboardMode()) choosePlays (g); else selectGroup (g); });
+        if (psr.keyboardMode() && psr.keyZones().size() > 1) menu.addItem ("Split Groups", true, barGroup() == psr.splitGroups(), [this] { choosePlays (psr.splitGroups()); });
         if (menu.getNumItems() < 2 && psr.keyboardMode()) menu.addItem ("To make a group, select a pad and use Group...", false, false, [] {});
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (sound).withDeletionCheck (*this));
         return;

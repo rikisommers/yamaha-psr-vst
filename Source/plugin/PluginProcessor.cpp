@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "../dsp/DrumDesigner.h"
 #include "PluginEditor.h"
 
 // A whole-number parameter that the host and the knobs turn the other way; its stored value is the chip's own.
@@ -48,7 +49,15 @@ static juce::AudioProcessorValueTreeState::ParameterLayout createLayout (const I
     for (auto& [name, from] : instrument.sections) groups.push_back (std::make_unique<juce::AudioProcessorParameterGroup> (name.toLowerCase().removeCharacters (" "), name, " | "));
     const auto groupOf = [&] (int index)                        // or groups.size() for none
     {
-        for (size_t s = instrument.sections.size(); s-- > 0;) if (index >= instrument.sections[s].second) return sections + s;
+        int newest = -1;                                        // whichever began last
+        size_t found = groups.size();
+        for (size_t s = 0; s < instrument.sections.size(); ++s) if (const int first = instrument.sections[s].second; index >= first && first > newest) { newest = first; found = sections + s; }
+        if (newest >= 0)
+        {
+            for (size_t b = 0; b < instrument.soundBlocks.size(); ++b)
+                if (const auto& block = instrument.soundBlocks[b]; index >= block.first && block.first > newest) { newest = block.first; found = blockGroups[b] + (size_t) std::min (instrument.pads, (index - block.first) / block.size); }
+            return found;
+        }
         if (index < instrument.pads * instrument.padStride) return (size_t) (index / instrument.padStride);
         int from = 0;
         size_t group = groups.size();
@@ -526,7 +535,7 @@ void PsrProcessor::removePad (int pad)
     const Step step (*this, "Remove " + soundName (pad));
     const int group = groupOf (pad);
     setPad (pad, Instrument::inKit, 0.0f);
-    if (group >= 0 && padsIn (group) == 0 && keyboardPlays() == group) setKeyboardPlays (-1);
+    if (group >= 0 && padsIn (group) == 0 && (keyboardPlays() == group || (keyboardPlays() == splitGroups() && keyZones().empty()))) setKeyboardPlays (-1);
     removed = pad;
 }
 
@@ -545,6 +554,18 @@ int PsrProcessor::padsIn (int group) const
     int mask = 0;
     for (int pad = 0; pad < instrument->pads; ++pad) if (inKit (pad) && groupOf (pad) == group) mask |= 1 << pad;
     return mask;
+}
+
+std::vector<PsrProcessor::KeyZone> PsrProcessor::keyZones() const
+{
+    std::vector<KeyZone> zones;
+    for (int g = 0; g < instrument->groups; ++g) if (padsIn (g) != 0) zones.push_back ({ g, 0, 0, 0 });
+    for (size_t i = 0; i < zones.size(); ++i)
+    {
+        const auto z = psr::DrumDesigner::zoneOf ((int) i, (int) zones.size());
+        zones[i] = { zones[i].group, z.first, z.last, z.root };
+    }
+    return zones;
 }
 
 int PsrProcessor::freeGroup() const
@@ -567,7 +588,7 @@ void PsrProcessor::setGroup (int pad, int group)
         foldedGroups &= ~(1 << group);
     }
     setPad (pad, "group", (float) group + 1.0f);
-    if (before >= 0 && padsIn (before) == 0 && keyboardPlays() == before) setKeyboardPlays (-1);
+    if (before >= 0 && padsIn (before) == 0 && (keyboardPlays() == before || (keyboardPlays() == splitGroups() && keyZones().empty()))) setKeyboardPlays (-1);
 }
 
 void PsrProcessor::ungroup (int group) { const Step step (*this, "Ungroup " + groupName (group)); const int mask = padsIn (group); for (int pad = 0; pad < instrument->pads; ++pad) if ((mask >> pad) & 1) setGroup (pad, -1); }

@@ -3,7 +3,7 @@
 namespace
 {
 const juce::Colour caseColour { 0xff1b1c1f }, panelColour { 0xff26282c }, lineColour { 0xff3c3f45 }, inkColour { 0xffe9e4d6 }, dimColour { 0xffa19d92 };
-constexpr int headerHeight = 48, rowHeight = 76, footerHeight = 70;
+constexpr int headerHeight = 48, scopeHeight = 58, columnsTop = headerHeight + scopeHeight, rowHeight = 76, footerHeight = 70;
 constexpr int columnTitle = 24, labelHeight = 14, knobHeight = 56, menuHeight = 32, triggerHeight = 62, editHeight = 28, soundBarHeight = 38;
 
 juce::Font font (float size, bool bold = false) { return juce::Font (juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain)); }
@@ -118,11 +118,11 @@ private:
 class Graph : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
 {
 public:
-    Graph (PsrProcessor& p, const EnvelopeGraph& g, const juce::String& title, juce::Colour c) : psr (p), source (g), colour (c)
+    Graph (PsrProcessor& p, const EnvelopeGraph& g, const juce::String& title, juce::Colour c) : psr (p), source (g), colour (c), title_ (title)
     {
         setTitle (title + " graph");
         timerCallback();
-        startTimerHz (20);
+        startTimerHz (30);
     }
     float seconds() const { return span; }
     const EnvelopeView& shown() const { return view; }
@@ -156,11 +156,20 @@ public:
         }
         g.setColour (colour.withAlpha (dim ? 0.35f : 1.0f));
         g.strokePath (line, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved));
+        if (view.dot && ! dim)
+        {
+            const auto at = place (view.dot->seconds, view.dot->level);
+            g.setColour (inkColour.withAlpha (0.25f));
+            g.drawVerticalLine (juce::roundToInt (at.x), area.getY(), area.getBottom());
+            g.setColour (inkColour);
+            g.fillEllipse (juce::Rectangle<float> (6.0f, 6.0f).withCentre (at));
+        }
         g.setColour (dimColour);
         g.setFont (font (9.0f));
         const auto footer = box.reduced (4.0f, 0.0f).withTop (area.getBottom());
         g.drawText (span < 0.999f ? juce::String (juce::roundToInt (span * 1000.0f)) + " ms" : juce::String (std::round (span * 10.0f) / 10.0f) + " s", footer, juce::Justification::centredRight);
         if (dim) g.drawText (view.why.isEmpty() ? "no effect" : view.why, footer, juce::Justification::centredLeft);
+        else if (view.note.isNotEmpty()) g.drawText (view.note, footer, juce::Justification::centredLeft);
     }
 
 private:
@@ -169,12 +178,18 @@ private:
         auto now = source ([this] (const juce::String& id) { auto* v = psr.state.getRawParameterValue (id); jassert (v != nullptr); return v != nullptr ? v->load() : 0.0f; });
         const auto same = [] (const psr::EnvelopeCurve& a, const psr::EnvelopeCurve& b)
         { return a.keyUp == b.keyUp && std::equal (a.points.begin(), a.points.end(), b.points.begin(), b.points.end(), [] (auto& p, auto& q) { return p.seconds == q.seconds && p.level == q.level; }); };
-        if (span > 0.0f && now.amount == view.amount && now.why == view.why && same (now.curve, view.curve)) return;
+        if (span > 0.0f && now.amount == view.amount && now.why == view.why && now.note == view.note && same (now.curve, view.curve))
+        {
+            const bool still = now.dot.has_value() == view.dot.has_value() && (! now.dot || (now.dot->seconds == view.dot->seconds && now.dot->level == view.dot->level));
+            view.dot = now.dot;
+            if (! still && view.amount != 0.0f) repaint();
+            return;
+        }
         view = std::move (now);
         span = 0.01f;                                           // round lengths, so that the scale holds still while a knob turns
         for (float decade = 0.01f; span < view.curve.end() * 0.999f; decade *= 10.0f)
             for (float step : { 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 5.0f, 7.0f, 10.0f }) if ((span = decade * step) >= view.curve.end() * 0.999f) break;
-        setTooltip ((colour == juce::Colour (0xffb38ad6) ? "Where the LFO takes its target: the bottom is the least it can be, the top the most" : "The envelope over time") + juce::String (view.curve.keyUp >= 0.0f ? "; the dashed line is where the key is let go" : "")
+        setTooltip ((colour == juce::Colour (0xffb38ad6) ? "Where the LFO takes its target: the bottom is the least it can be, the top the most. The dot is where it is now" : view.dot || title_.containsIgnoreCase ("mix") ? "The envelope over time. The dot follows the newest note" : "The envelope over time") + juce::String (view.curve.keyUp >= 0.0f ? "; the dashed line is where the key is let go" : "")
                     + (view.amount == 0.0f ? ".\nDimmed because it has no effect: " + view.why : view.amount < 0.0f ? ".\nUpside down because Env Amt is negative" : ""));
         repaint();
     }
@@ -182,15 +197,121 @@ private:
     PsrProcessor& psr;
     const EnvelopeGraph source;
     const juce::Colour colour;
+    const juce::String title_;
     EnvelopeView view;
     float span = 0.0f;
 };
 
-// A titled strip of controls, and the graph of their envelope if they have one.
-class Panel : public juce::Component
+// The plugin's output: its waveform, its spectrum and its peak level.
+class Scope : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
 {
 public:
-    Panel (PsrProcessor& p, const PanelSpec& spec) : title (spec.title), accent (spec.colour)
+    Scope (const OutputTap& t, juce::Colour c) : tap (t), colour (c)
+    {
+        setTitle ("Output display");
+        setTooltip ("What the plugin is putting out. Left: the waveform, enlarged to fit. Right: the spectrum from 30 Hz to 20 kHz, where aliasing shows up as extra peaks between the harmonics");
+        startTimerHz (30);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto all = getLocalBounds().toFloat().reduced (2.0f);
+        auto meter = all.removeFromRight (64.0f);
+        const auto waveBox = all.removeFromLeft (all.getWidth() * 0.45f).withTrimmedRight (2.0f), box = all.withTrimmedLeft (2.0f);
+        g.setColour (juce::Colour (0xff141517));
+        for (auto& b : { waveBox, box }) g.fillRoundedRectangle (b, 4.0f);
+
+        const auto area = waveBox.reduced (4.0f);
+        g.setColour (lineColour);
+        g.drawHorizontalLine (juce::roundToInt (area.getCentreY()), area.getX(), area.getRight());
+        if (now.peak > silent)
+        {
+            juce::Path line;
+            const float gain = area.getHeight() * 0.48f / now.peak;
+            const size_t count = now.wave.size();
+            for (size_t i = 0; i < count; ++i)
+            {
+                const juce::Point<float> at (area.getX() + area.getWidth() * (float) i / (float) (count - 1), area.getCentreY() - gain * now.wave[i]);
+                if (i == 0) line.startNewSubPath (at); else line.lineTo (at);
+            }
+            g.setColour (colour);
+            g.strokePath (line, juce::PathStrokeType (1.4f));
+        }
+
+        const auto bars = box.reduced (4.0f);
+        const auto x = [&] (float band) { return bars.getX() + bars.getWidth() * band / (float) (OutputAnalysis::bands - 1); };
+        g.setFont (font (9.0f));
+        for (auto [hz, name] : { std::pair { 100.0f, "100" }, { 1000.0f, "1k" }, { 10000.0f, "10k" } })
+        {
+            const float at = x ((float) (OutputAnalysis::bands - 1) * std::log (hz / OutputAnalysis::lowest) / std::log (OutputAnalysis::highest / OutputAnalysis::lowest));
+            g.setColour (lineColour);
+            g.drawVerticalLine (juce::roundToInt (at), bars.getY(), bars.getBottom());
+            g.setColour (dimColour);
+            g.drawText (name, juce::Rectangle<float> (at + 3.0f, bars.getY() - 2.0f, 30.0f, 10.0f), juce::Justification::left);
+        }
+        juce::Path top;
+        for (int b = 0; b < OutputAnalysis::bands; ++b)
+        {
+            const juce::Point<float> at (x ((float) b), bars.getBottom() - bars.getHeight() * juce::jlimit (0.0f, 1.0f, 1.0f - now.spectrum[(size_t) b] / OutputAnalysis::floorDb));
+            if (b == 0) top.startNewSubPath (at); else top.lineTo (at);
+        }
+        auto fill = top;
+        fill.lineTo (bars.getBottomRight());
+        fill.lineTo (bars.getBottomLeft());
+        fill.closeSubPath();
+        g.setColour (colour.withAlpha (0.25f));
+        g.fillPath (fill);
+        g.setColour (colour);
+        g.strokePath (top, juce::PathStrokeType (1.2f));
+
+        meter.removeFromLeft (6.0f);
+        const float db = juce::Decibels::gainToDecibels (held, -60.0f);
+        g.setColour (dimColour);
+        g.setFont (font (11.0f));
+        g.drawText ("Peak", meter.removeFromTop (16.0f), juce::Justification::centred);
+        g.setColour (held > 0.8f ? juce::Colour (0xffe8a33d) : inkColour);                  // where the soft limiter starts
+        g.setFont (font (12.0f, true));
+        g.drawText (db <= -60.0f ? juce::String ("-") : juce::String (db, 1) + " dB", meter.removeFromTop (18.0f), juce::Justification::centred);
+        const auto bar = meter.withTrimmedTop (4.0f).withHeight (6.0f);
+        g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * (1.0f + db / 60.0f)), 2.0f);
+        g.setColour (lineColour);
+        g.drawRoundedRectangle (bar, 2.0f, 1.0f);
+    }
+
+private:
+    static constexpr float silent = 0.0003f;
+    void timerCallback() override
+    {
+        const auto at = tap.position();
+        std::array<float, OutputAnalysis::length> x {};
+        missed = at == seen ? missed + 1 : 0;
+        if (missed > 0 && missed < 10) return;                  // between two of the host's blocks. Longer than that, it has stopped
+        if (missed == 0) tap.latest (x.data(), (int) x.size());
+        seen = at;
+        float loudest = 0.0f;
+        for (float v : x) loudest = juce::jmax (loudest, std::abs (v));
+        if (loudest <= silent && idle) return;
+        now.update (x.data(), tap.rate);
+        held = juce::jmax (now.peak, held * 0.93f);
+        idle = loudest <= silent && held < 0.001f && *std::max_element (now.spectrum.begin(), now.spectrum.end()) <= OutputAnalysis::floorDb;
+        if (idle) held = 0.0f;
+        repaint();
+    }
+
+    const OutputTap& tap;
+    const juce::Colour colour;
+    OutputAnalysis now;
+    juce::uint32 seen = 0;
+    int missed = 0;
+    float held = 0.0f;
+    bool idle = true;
+};
+
+// A titled strip of controls, and the graph of their envelope if they have one.
+class Panel : public juce::Component, private juce::Timer
+{
+public:
+    Panel (PsrProcessor& p, const PanelSpec& spec) : title (spec.title), accent (spec.colour), ids (spec.ids), shows (spec.shows), value ([&p] (const juce::String& id) { return p.state.getRawParameterValue (id)->load(); })
     {
         for (auto& id : spec.ids)
         {
@@ -199,9 +320,19 @@ public:
             auto* c = controls.add (new Control (p.state, p.instrument->params[(size_t) index], accent));
             addAndMakeVisible (c);
             weight += c->weight;
-            static const juce::StringArray movable { "crushMix", "chipClock", "leak", "crushJitter", "crushRate", "crushBits" };
-            if (movable.contains (id) && p.instrument->indexOf ("lfo2Target") >= 0)
-                c->follow ([&p, id] { return p.instrument->live (id, [&p] (const juce::String& other) { return p.state.getRawParameterValue (other)->load(); }); });
+            if (p.instrument->canMove (id)) c->follow ([this, &p, id] { return p.instrument->live (id, value); });
+        }
+        if (shows)                                              // room for the longest set of controls
+        {
+            weight = 0.0f;
+            for (int choice = 0; choice < 8; ++choice)
+            {
+                float sum = 0.0f;
+                for (int i = 0; i < ids.size(); ++i) if (shows (ids[i], [choice] (const juce::String&) { return (float) choice; })) sum += controls[i]->weight;
+                weight = juce::jmax (weight, sum);
+            }
+            timerCallback();
+            startTimerHz (15);
         }
         if (! spec.graph) return;
         graph = std::make_unique<Graph> (p, spec.graph, spec.title, accent);
@@ -224,6 +355,7 @@ public:
         float x = area.getX();
         for (auto* c : controls)
         {
+            if (! c->isVisible()) continue;
             const float w = area.getWidth() * c->weight / weight;
             c->setBounds (juce::Rectangle<float> (x, area.getY(), w, area.getHeight()).toNearestInt());
             x += w;
@@ -234,8 +366,19 @@ public:
     float weight = 0.0f;
 
 private:
+    void timerCallback() override
+    {
+        bool changed = false;
+        for (int i = 0; i < ids.size(); ++i)
+            if (const bool show = shows (ids[i], value); show != controls[i]->isVisible()) { controls[i]->setVisible (show); changed = true; }
+        if (changed) resized();
+    }
+
     juce::String title;
     juce::Colour accent;
+    const juce::StringArray ids;
+    const std::function<bool (const juce::String&, const ValueOf&)> shows;
+    const ValueOf value;
     static constexpr float graphWeight = 2.2f;
     juce::OwnedArray<Control> controls;
     std::unique_ptr<Graph> graph;
@@ -352,6 +495,79 @@ private:
     const StackRows stack;
 };
 
+// How the chosen algorithm connects the operators: modulators above what they feed, the ones you hear at the bottom.
+class AlgorithmDiagram : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit AlgorithmDiagram (juce::Colour c) : accent (c)
+    {
+        setTitle ("Algorithm diagram");
+        setTooltip ("How the operators are connected. An arrow means the upper one modulates the lower one. Coloured ones are heard; the filled one is the main carrier. The loop on 1 is Feedback");
+    }
+    void show (int newAlgorithm, bool newFeedback, const std::array<ColumnSpec::Role, 4>& newRoles)
+    {
+        if (newAlgorithm == algorithm && newFeedback == feedback && newRoles == roles) return;
+        algorithm = newAlgorithm; feedback = newFeedback; roles = newRoles;
+        repaint();
+    }
+    void paint (juce::Graphics& g) override
+    {
+        struct Place { float x; int row; };                     // row 3 is the bottom one
+        static constexpr Place places[8][4] = { { { 0, 0 }, { 0, 1 }, { 0, 2 }, { 0, 3 } },             { { -0.6f, 1 }, { 0.6f, 1 }, { 0, 2 }, { 0, 3 } },
+                                                { { -0.6f, 2 }, { 0.6f, 1 }, { 0.6f, 2 }, { 0, 3 } },   { { -0.6f, 1 }, { -0.6f, 2 }, { 0.6f, 2 }, { 0, 3 } },
+                                                { { -0.6f, 2 }, { -0.6f, 3 }, { 0.6f, 2 }, { 0.6f, 3 } }, { { 0, 2 }, { -1, 3 }, { 0, 3 }, { 1, 3 } },
+                                                { { -1, 2 }, { -1, 3 }, { 0, 3 }, { 1, 3 } },           { { -1.5f, 3 }, { -0.5f, 3 }, { 0.5f, 3 }, { 1.5f, 3 } } };
+        const auto r = getLocalBounds().toFloat().reduced (2.0f, 1.0f);
+        const float pitch = (r.getHeight() - 9.0f) / 4.0f, box = juce::jmin (17.0f, pitch - 8.0f), across = juce::jmin (25.0f, r.getWidth() / 4.0f);
+        int top = 3;
+        for (auto& p : places[algorithm]) top = juce::jmin (top, p.row);
+        const float lift = 0.5f * pitch * (float) top;          // the shorter ones in the middle
+        const auto at = [&] (int op) { const auto& p = places[algorithm][op]; return juce::Point<float> (r.getCentreX() + p.x * across, r.getY() + pitch * ((float) p.row + 0.5f) - lift); };
+        const float bus = at (3).y + box * 0.5f + 6.0f;
+
+        g.setColour (dimColour);
+        float left = at (3).x, right = left;
+        for (int op = 0; op < 4; ++op)
+        {
+            const auto from = at (op);
+            for (int to = 0; to < 4; ++to)
+                if (psr::opqFeeds (algorithm, op, to)) g.drawArrow ({ from.translated (0, box * 0.5f), at (to).translated (juce::jlimit (-4.0f, 4.0f, (from.x - at (to).x) * 0.3f), -box * 0.5f) }, 1.2f, 5.0f, 4.0f);
+            if (roles[(size_t) op] == ColumnSpec::modulator) continue;
+            g.drawLine (from.x, from.y + box * 0.5f, from.x, bus, 1.2f);
+            left = juce::jmin (left, from.x); right = juce::jmax (right, from.x);
+        }
+        g.drawLine (left - 8.0f, bus, right + 8.0f, bus, 1.6f);
+        if (feedback)
+        {
+            const auto one = at (0);
+            juce::Path loop;
+            loop.startNewSubPath (one.x - box * 0.5f, one.y + 3.0f);
+            loop.lineTo (one.x - box * 0.5f - 4.0f, one.y + 3.0f);
+            loop.lineTo (one.x - box * 0.5f - 4.0f, one.y - box * 0.5f - 3.5f);
+            loop.lineTo (one.x, one.y - box * 0.5f - 3.5f);
+            loop.lineTo (one.x, one.y - box * 0.5f);
+            g.strokePath (loop, juce::PathStrokeType (1.1f));
+        }
+        g.setFont (font (11.0f, true));
+        for (int op = 0; op < 4; ++op)
+        {
+            const auto b = juce::Rectangle<float> (box, box).withCentre (at (op));
+            const auto role = roles[(size_t) op];
+            g.setColour (role == ColumnSpec::mainCarrier ? accent : caseColour);
+            g.fillRoundedRectangle (b, 3.0f);
+            g.setColour (role == ColumnSpec::modulator ? dimColour : accent);
+            g.drawRoundedRectangle (b, 3.0f, 1.2f);
+            g.setColour (role == ColumnSpec::mainCarrier ? caseColour : role == ColumnSpec::carrier ? accent : inkColour);
+            g.drawText (juce::String (op + 1), b, juce::Justification::centred);
+        }
+    }
+private:
+    const juce::Colour accent;
+    int algorithm = 0;
+    bool feedback = false;
+    std::array<ColumnSpec::Role, 4> roles {};
+};
+
 // One drum, pad, operator or section: its main controls in a stack, trigger pads, and Edit for the rest.
 class Column : public juce::Component
 {
@@ -388,6 +604,7 @@ public:
             edit.onClick = [this] { actions.edit(); };
             addAndMakeVisible (edit);
         }
+        if (spec.diagram) { diagram = std::make_unique<AlgorithmDiagram> (p.instrument->accent); addAndMakeVisible (*diagram); }
         if (pad >= 0) addMouseListener (this, true);
         refresh (false, false);
     }
@@ -411,6 +628,15 @@ public:
             }
             padButton->show (juce::MidiMessage::getMidiNoteName (juce::roundToInt (psr.padValue (pad, "note")), true, true, 3), psr.soundName (pad), isSelected);
         }
+        const ValueOf value = [this] (const juce::String& id) { return psr.state.getRawParameterValue (id)->load(); };
+        if (spec.role)
+            if (const auto r = spec.role (value); r != role) { role = r; repaint(); }
+        if (diagram != nullptr)
+        {
+            std::array<ColumnSpec::Role, 4> roles {};
+            for (size_t op = 0; op < 4; ++op) roles[op] = psr.instrument->columns[op].role (value);
+            diagram->show (juce::roundToInt (value ("algorithm")), value ("feedback") > 0.5f, roles);
+        }
         edit.setToggleState (isEditing, juce::dontSendNotification);
         if (selected != isSelected) { selected = isSelected; repaint(); }
     }
@@ -430,6 +656,14 @@ public:
         g.setColour (selected ? caseColour : inkColour);
         g.setFont (font (13.0f, true));
         g.drawText (spec.title, title, juce::Justification::centred);
+        if (! spec.role) return;
+        const bool main = role == ColumnSpec::mainCarrier;      // in the gap over the first knob
+        const auto label = juce::Rectangle<float> (r.getX(), (float) columnTitle, r.getWidth(), (float) labelHeight).withSizeKeepingCentre (86.0f, 13.0f);
+        g.setColour (accent);
+        if (main) g.fillRoundedRectangle (label, 6.0f);
+        g.setColour (main ? caseColour : role == ColumnSpec::carrier ? accent : dimColour);
+        g.setFont (font (10.0f, true));
+        g.drawText (main ? "MAIN CARRIER" : role == ColumnSpec::carrier ? "CARRIER" : "MODULATOR", label, juce::Justification::centred);
     }
 
     void resized() override
@@ -450,6 +684,10 @@ public:
             if (! stack.needsLabel (*psr.instrument, spec.main[(int) i], i) && stack.rows[i].height > knobHeight) cell.removeFromTop (labelHeight);
             cells[i]->setBounds (cell.withSizeKeepingCentre (width, cell.getHeight()).withTrimmedBottom (2));
         }
+        if (diagram == nullptr) return;
+        int y = columnTitle;                                    // in the rows that this column leaves empty
+        for (int i = 0; i < spec.main.size(); ++i) y += stack.rows[(size_t) i].height;
+        diagram->setBounds (getLocalBounds().reduced (5, 0).withTop (y + 2).withBottom (edit.getY() - 2));
     }
 
 private:
@@ -459,6 +697,7 @@ private:
         jassert (index >= 0);
         auto c = std::make_unique<Control> (psr.state, psr.instrument->params[(size_t) index], psr.instrument->accent, showLabel, true);
         addAndMakeVisible (*c);
+        if (psr.instrument->canMove (id)) c->follow ([this, id] { return psr.instrument->live (id, [this] (const juce::String& other) { return psr.state.getRawParameterValue (other)->load(); }); });
         return c;
     }
 
@@ -471,9 +710,11 @@ private:
     std::vector<std::unique_ptr<Control>> cells;
     juce::OwnedArray<juce::Button> triggers;
     PadButton* padButton = nullptr;
+    std::unique_ptr<AlgorithmDiagram> diagram;
     juce::TextButton edit { "Edit" };
     juce::String decayId;
     bool selected = false;
+    ColumnSpec::Role role = ColumnSpec::modulator;
 };
 } // namespace
 
@@ -615,6 +856,10 @@ PsrEditor::PsrEditor (PsrProcessor& p)
     };
     for (auto* b : { &previous, &patch, &next, &save, &init }) content.addAndMakeVisible (b);
 
+    scope = std::make_unique<Scope> (p.output, instrument.accent);
+    scope->setBounds (8, headerHeight, contentWidth - 16, scopeHeight - 4);
+    content.addAndMakeVisible (*scope);
+
     const StackRows stack (instrument);
     const int count = (int) instrument.columns.size();
     columnsHeight = Column::heightFor (instrument, stack);
@@ -622,7 +867,7 @@ PsrEditor::PsrEditor (PsrProcessor& p)
     {
         key = std::make_unique<KeyColumn> (stack);
         content.addAndMakeVisible (*key);
-        key->setBounds (8, headerHeight, KeyColumn::width, columnsHeight);
+        key->setBounds (8, columnsTop, KeyColumn::width, columnsHeight);
     }
     for (int i = 0; i < count; ++i)
     {
@@ -658,7 +903,7 @@ void PsrEditor::layoutColumns()
         columns[i]->setVisible (i >= pads || psr.inKit (i));
         if (! columns[i]->isVisible()) continue;
         const int x = left + juce::roundToInt ((float) at++ * width);
-        columns[i]->setBounds (x, headerHeight, left + juce::roundToInt ((float) at * width) - x, columnsHeight);
+        columns[i]->setBounds (x, columnsTop, left + juce::roundToInt ((float) at * width) - x, columnsHeight);
     }
 }
 
@@ -733,7 +978,7 @@ void PsrEditor::rebuildAdvanced()
 {
     const auto& instrument = *psr.instrument;
     panels.clear();
-    int y = headerHeight + columnsHeight + (instrument.pads > 0 ? soundBarHeight : 0);
+    int y = columnsTop + columnsHeight + (instrument.pads > 0 ? soundBarHeight : 0);
     if (psr.editing)
     {
         shownEngine = instrument.pads > 0 ? juce::roundToInt (psr.padValue (psr.selected, "engine")) : -1;
@@ -771,7 +1016,7 @@ void PsrEditor::rebuildAdvanced()
 
 void PsrEditor::addSoundBar()
 {
-    soundBarTop = headerHeight + columnsHeight;
+    soundBarTop = columnsTop + columnsHeight;
     auto bar = juce::Rectangle<int> (12, soundBarTop + 3, contentWidth - 24, 30);
     soundTitle.setFont (font (14.0f, true));
     soundTitle.setColour (juce::Label::textColourId, inkColour);
@@ -798,7 +1043,7 @@ void PsrEditor::addSoundBar()
     emptyKit.setColour (juce::Label::textColourId, dimColour);
     emptyKit.setJustificationType (juce::Justification::centred);
     emptyKit.setInterceptsMouseClicks (false, false);
-    emptyKit.setBounds (0, headerHeight, contentWidth, columnsHeight);
+    emptyKit.setBounds (0, columnsTop, contentWidth, columnsHeight);
     content.addChildComponent (emptyKit);
     sound.setTooltip ("Choose a sound for this pad. Its note, choke group and pan stay as they are");
     saveSoundButton.setTooltip ("Save this pad's sound on its own, to use on any pad in any kit");

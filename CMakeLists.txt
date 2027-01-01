@@ -64,7 +64,7 @@ if(PSR_BUILD_PLUGIN)
         target_sources(${target} PRIVATE ${shared_sources})
         target_compile_definitions(${target} PUBLIC ${shared_definitions} PSR_INSTRUMENT=${instrument})
         target_link_libraries(${target}
-            PRIVATE psr_engine juce::juce_audio_utils
+            PRIVATE psr_engine juce::juce_audio_utils juce::juce_dsp
             PUBLIC juce::juce_recommended_config_flags)
         if(APPLE)   # ad-hoc signature, enough for local use; distribution needs a Developer ID
             foreach(format AU Standalone)
@@ -84,7 +84,7 @@ if(PSR_BUILD_PLUGIN)
     juce_add_console_app(PluginTests PRODUCT_NAME "PluginTests")
     target_sources(PluginTests PRIVATE tests/PluginTests.cpp ${shared_sources})
     target_compile_definitions(PluginTests PRIVATE ${shared_definitions} JucePlugin_Name="PSR" JUCE_MODAL_LOOPS_PERMITTED=1)
-    target_link_libraries(PluginTests PRIVATE psr_engine juce::juce_audio_utils juce::juce_recommended_config_flags)
+    target_link_libraries(PluginTests PRIVATE psr_engine juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
     foreach(index RANGE 5)
         add_test(NAME plugin-${index} COMMAND PluginTests ${index})
     endforeach()

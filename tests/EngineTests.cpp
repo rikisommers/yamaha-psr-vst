@@ -219,6 +219,129 @@ static void mixCoversEverything()
     std::snprintf (text, sizeof text, "half-mixed sound after moving Chip Clock and putting it back: %+.2f dB", back);
     check (std::abs (back) < 0.2f, text);
 
+    // The algorithm diagram: in every mix of operators, one is heard exactly when the drawn arrows lead from it to the output.
+    {
+        int right = 0, wrong = 0;
+        for (int algorithm = 0; algorithm < 8; ++algorithm)
+        {
+            std::array<std::vector<float>, 16> sounds;
+            for (int on = 0; on < 16; ++on)
+            {
+                Opq::Params q;
+                q.patch.algorithm = algorithm; q.patch.feedback = 0;
+                for (int n = 0; n < 4; ++n) { auto& o = q.patch.ops[(size_t) n]; o.mult = n + 1; o.level = on >> n & 1 ? 20 : 127; }
+                Rig<Opq> rig (q);
+                rig.midi (0x90, 60, 110);
+                sounds[(size_t) on] = rig.run (0.05);
+            }
+            for (int on = 1; on < 16; ++on) for (int n = 0; n < 4; ++n)
+            {
+                if (! (on >> n & 1)) continue;
+                int reached = 1 << n;
+                for (int from = 0; from < 4; ++from) for (int to = from + 1; to < 4; ++to)
+                    if ((reached >> from & 1) && (on >> to & 1) && opqFeeds (algorithm, from, to)) reached |= 1 << to;
+                const auto &a = sounds[(size_t) on], &b = sounds[(size_t) (on & ~(1 << n))];
+                float difference = 0;
+                for (size_t i = 0; i < a.size(); ++i) difference = std::max (difference, std::abs (a[i] - b[i]));
+                ((difference > 0.002f) == ((reached & opqCarriers[algorithm]) != 0) ? right : wrong)++;
+            }
+        }
+        std::snprintf (text, sizeof text, "the algorithm diagram agrees with the sound in %d cases, and not in %d", right, wrong);
+        check (wrong == 0 && right == 256, text);
+    }
+
+    // LFO 2 and 3 on the rest of the synth: the first half of a square wave must sound like the knob set there by hand.
+    {
+        using L = ShapeParams::AliasLfo;
+        const auto matches = [&] (const char* name, auto params, int module, int target, int op, float amount, auto byHand)
+        {
+            using Synth = std::conditional_t<std::is_same_v<decltype (params), Opq::Params>, Opq, Opll>;
+            params.shape.filterType = ShapeParams::lowPass12; params.shape.cutoff = 1500; params.shape.resonance = 0.3f;
+            auto moved = params, set = params;
+            auto& o = moved.shape.aliasLfos[1];
+            o.module = module; o.op = op; o.amount = amount; o.rate = 1; o.shape = ShapeParams::square; o.sync = true;
+            (module == L::filter ? o.filterTarget : o.opTarget) = target;
+            byHand (set);
+            Rig<Synth> plain (params), a (moved), b (set);
+            for (auto* r : { &plain, &a, &b }) r->midi (0x90, 60, 110);
+            auto x = a.run (0.3), y = b.run (0.3), z = plain.run (0.3);
+            for (auto* r : { &plain, &a, &b }) r->midi (0x80, 60, 0);            // and the release
+            for (auto [r, to] : { std::pair { &a, &x }, { &b, &y }, { &plain, &z } }) { const auto more = r->run (0.15); to->insert (to->end(), more.begin(), more.end()); }
+            std::snprintf (text, sizeof text, "%s: %.0f dB from the knob set by hand, %.0f dB from no LFO", name, level (y, x), level (z, x));
+            check (level (y, x) < -50 && level (z, x) > -30, text);
+        };
+        const float octave = std::cbrt (0.5f);                  // the amount for 12 semitones
+        Opq::Params q;
+        q.patch = opqPresets[0].patch;
+        q.patch.algorithm = 5;                                  // op 1 modulates, the others are heard
+        for (auto& o : q.patch.ops) { o = {}; o.level = 30; o.decay = 20; }          // quick enough to reach the sustain stage
+        matches ("LFO 3 on Cutoff", q, L::filter, 0, 0, -0.4f, [] (auto& p) { p.shape.cutoff = 375; });
+        matches ("LFO 3 on Resonance", q, L::filter, 1, 0, 1.0f, [] (auto& p) { p.shape.resonance = 0.8f; });
+        matches ("LFO 3 on Pitch", q, L::pitch, 0, 0, octave, [] (auto& p) { p.shape.octave = 1; });
+        for (int n = 0; n < 4; ++n)
+        {
+            char name[64];
+            const auto each = [&] (const char* what, int target, float amount, auto edit)
+            { std::snprintf (name, sizeof name, "LFO 3 on operator %d %s", n + 1, what); matches (name, q, L::oper, target, n, amount, [&] (auto& p) { edit (p.patch.ops[(size_t) n]); }); };
+            each ("Multiple", L::multiple, 0.4f, [] (auto& o) { o.mult += 3; });
+            each ("Pitch", L::opPitch, octave, [] (auto& o) { o.pitch = 12; });
+            each ("Level", L::level, 0.2f, [] (auto& o) { o.level = 55; });
+            each ("Attack", L::attackTime, 0.8f, [] (auto& o) { o.attack = 19; });
+            each ("Decay", L::decayTime, 0.8f, [] (auto& o) { o.decay = 8; });
+            each ("Sustain", L::sustainLevel, -0.8f, [] (auto& o) { o.sustainLevel = 8; });
+            each ("Release", L::releaseTime, 0.8f, [] (auto& o) { o.release = 1; });
+            each ("Sus Fade", L::sustainFade, -0.8f, [] (auto& o) { o.sustainRate = 12; });
+            each ("Detune", L::detune, 1.0f, [] (auto& o) { o.detune = std::min (31, o.detune + 31); });
+        }
+        Opll::Params m;
+        m.patch = OpllPatch::fromRegisters (opllRom[4].registers);
+        m.patch.mod = m.patch.car = {};
+        m.patch.mod.decay = m.patch.car.decay = 7;
+        m.patch.mod.held = false;                               // with Hold on, this chip has no use for a modulator's release
+        m.patch.modLevel = 20;
+        matches ("LFO 3 on the YM2413's Pitch", m, L::pitch, 0, 0, octave, [] (auto& p) { p.shape.octave = 1; });
+        matches ("LFO 3 on the modulator's Multiple", m, L::oper, L::multiple, 0, 0.4f, [] (auto& p) { p.patch.mod.mult = 4; });
+        matches ("LFO 3 on the modulator's Pitch", m, L::oper, L::opPitch, 0, octave, [] (auto& p) { p.patch.mod.pitch = 12; });
+        matches ("LFO 3 on the modulator's Level", m, L::oper, L::level, 0, -0.2f, [] (auto& p) { p.patch.modLevel = 7; });
+        matches ("LFO 3 on the carrier's Multiple", m, L::oper, L::multiple, 1, 0.4f, [] (auto& p) { p.patch.car.mult = 4; });
+        matches ("LFO 3 on the carrier's Pitch", m, L::oper, L::opPitch, 1, octave, [] (auto& p) { p.patch.car.pitch = 12; });
+        for (int op : { 0, 1 })
+        {
+            char name[64];
+            const auto each = [&] (const char* what, int target, float amount, auto edit)
+            { std::snprintf (name, sizeof name, "LFO 3 on the %s's %s", op == 0 ? "modulator" : "carrier", what); matches (name, m, L::oper, target, op, amount, [&] (auto& p) { edit (op == 0 ? p.patch.mod : p.patch.car); }); };
+            each ("Attack", L::attackTime, 1.0f, [] (auto& o) { o.attack = 8; });
+            each ("Decay", L::decayTime, 0.8f, [] (auto& o) { o.decay = 1; });
+            each ("Sustain", L::sustainLevel, -0.8f, [] (auto& o) { o.sustainLevel = 10; });
+            each ("Release", L::releaseTime, 0.8f, [] (auto& o) { o.release = 0; });
+        }
+        m.patch.car.attack = 9;                                 // the level takes a millisecond to settle
+        matches ("LFO 3 on the carrier's Level", m, L::oper, L::level, 1, 0.25f, [] (auto& p) { p.shape.level -= 12; });
+    }
+
+    // LFO 2 and 3 with Delay and Attack: nothing until the delay is over, then gradually more
+    {
+        for (bool sync : { true, false })
+        {
+            Opq::Params q;
+            q.patch = opqPresets[2].patch;
+            Rig<Opq> still (q);
+            auto& o = q.shape.aliasLfos[0];
+            o.target = ShapeParams::AliasLfo::crushBits; o.amount = 0.8f; o.rate = 20; o.delayMs = 300; o.attackMs = 600; o.sync = sync;
+            Rig<Opq> late (q);
+            const auto next = [&] (double seconds) { const auto a = still.run (seconds), b = late.run (seconds); return level (a, b); };
+            next (1);                                           // running free before the note
+            for (auto* r : { &still, &late }) r->midi (0x90, 60, 110);
+            const float waiting = next (0.29); next (0.06);
+            const float early = next (0.1); next (0.5);
+            const float full = next (0.3);
+            for (auto* r : { &still, &late }) r->midi (0x90, 64, 110);           // a second key, with the first still down
+            const float again = next (0.25);
+            std::snprintf (text, sizeof text, "LFO Delay and Attack, Key Sync %s: %.0f dB, then %.0f, then %.0f; on a second key %.0f", sync ? "on" : "off", waiting, early, full, again);
+            check (waiting < -120 && early > -100 && full > early + 6 && (sync ? again < full - 10 : again > full - 6), text);
+        }
+    }
+
     // LFO 2 and 3
     const auto wobble = [&] (int target, float amount, Edit edit)
     {
@@ -597,6 +720,37 @@ int main (int argc, char** argv)
         tuning<Opll> ("YM2413", opll);
         tuning<Opq> ("YM3806", opq);
         tuning<Dsg> ("YM2163", dsg);
+
+        for (int pitch : { -24, -5, 7, 24 })
+        {
+            auto p = opll;
+            p.shape.spread = 0;
+            p.patch.modLevel = 63;
+            p.patch.car.pitch = pitch;
+            p.patch.mod.pitch = -pitch;
+            Rig<Opll> rig (p);
+            rig.midi (0x90, 57, 127);
+            rig.run (0.1);
+            const double expected = 220.0 * std::exp2 (pitch / 12.0), cents = 1200.0 * std::log2 (fundamental (rig.run (0.25), 48000, expected) / expected);
+            p.patch.car.pitch = p.patch.mod.pitch = 0;          // and back again while the note sounds
+            rig.synth->setParams (p);
+            rig.run (0.05);
+            const double back = 1200.0 * std::log2 (fundamental (rig.run (0.25), 48000, 220.0) / 220.0);
+            std::snprintf (text, sizeof text, "YM2413 carrier, Pitch %+d: %+.1f cents, back at 0: %+.1f", pitch, cents, back);
+            check (std::abs (cents) < 3.0 && std::abs (back) < 3.0, text);
+        }
+        {
+            auto p = opll;
+            p.shape.spread = 0;
+            p.patch.modLevel = 20;
+            p.patch.mod.vibrato = p.patch.car.vibrato = false;
+            const auto play = [&] (int mult, int pitch) { p.patch.mod.mult = mult; p.patch.mod.pitch = pitch; Rig<Opll> rig (p); rig.midi (0x90, 57, 127); return rig.run (0.2); };
+            const auto difference = [] (std::vector<float> a, const std::vector<float>& b) { for (size_t i = 0; i < a.size(); ++i) a[i] -= b[i]; return rms (a); };
+            const auto doubled = play (2, 0);
+            const float same = difference (play (1, 12), doubled) / rms (doubled), other = difference (play (1, 0), doubled) / rms (doubled);
+            std::snprintf (text, sizeof text, "YM2413 modulator, Pitch 12 is Multiple x 2: difference %.3f, without Pitch %.3f", same, other);
+            check (same < 0.05f && other > 0.2f, text);
+        }
 
         for (size_t n = 0; n < 4; ++n)                          // each operator alone
             for (int pitch : { -24, -5, 7, 24 })

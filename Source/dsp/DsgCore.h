@@ -23,6 +23,7 @@ public:
     void reset() { chip.reset(); on.fill (false); divider.fill (1023); octave.fill (0); velocity.fill (1.0f); }
     void setClock (double ratio) { clock = ratio; }
 
+    static void modulate (Params&, int, int, float) {}          // it has no operators
     void setParams (const Params& p)
     {
         params = p;

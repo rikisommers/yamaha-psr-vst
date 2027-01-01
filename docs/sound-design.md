@@ -14,6 +14,8 @@ A **modulator** bends the shape of a **carrier**. You hear the carrier; the modu
 | Character | the modulator's **Multiple** against the carrier's |
 | Bite, then noise | **Feedback** |
 
+The label on each operator says whether it is a carrier or a modulator; that changes with **Algorithm**. **Main Carrier** is the carrier with the highest Level, so it is the one to start with. The diagram under **Algorithm** shows which operator feeds which.
+
 Multiples, with the carrier at 1:
 
 - **1**: every harmonic. Bass, brass, strings.
@@ -29,6 +31,12 @@ Each operator in PSR YM3806 has a **Pitch** in semitones, on top of Multiple: **
 - **A chord from one key**: Algorithm 7, where all four operators are heard. Pitches 0, 3, 7, 12 are minor; 0, 4, 7, 12 are major. See *Minor Stab*.
 - **Pitch on a modulator only** adds no note. It changes the tone: 7 is rough and metallic, 12 is the same as doubling Multiple.
 
+PSR YM2413 has **Pitch** too, but you only hear its carrier, so it plays one note per key:
+
+- **Carrier and modulator at the same Pitch**: the whole sound moves, tone unchanged.
+- **Modulator at 7**: a rough tone that seems to sit an octave lower.
+- **For fifths**, play two keys, or use PSR YM3806.
+
 ## Eight starting points
 
 1. In PSR YM3806 click **Init**. That gives Algorithm 4: operator 1 bends 2, and 3 bends 4.
@@ -37,14 +45,14 @@ Each operator in PSR YM3806 has a **Pitch** in semitones, on top of Multiple: **
 
 | Sound | Feedback | Op 1: Multiple | Level | Attack | Decay | Sustain | Op 2: Multiple | Attack | Decay | Sustain | Release | Sus Fade |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **Bass** (play C1-C2) | 5 | 1 | 99 | 0 | 19 | 10 | 1 | 0 | 23 | 12 | 6 | 5 |
-| **Electric piano** | 0 | 14 | 77 | 0 | 16 | 8 | 1 | 0 | 22 | 12 | 8 | 6 |
-| **Bell** | 1 | 7 | 93 | 0 | 23 | 11 | 2 | 0 | 23 | 12 | 11 | 7 |
-| **Organ** | 0 | 2 | 87 | 0 | 31 | 15 | 1 | 3 | 31 | 15 | 3 | 0 |
-| **Pad, strings** | 4 | 1 | 95 | 18 | 26 | 13 | 1 | 19 | 27 | 14 | 10 | 0 |
-| **Brass** | 5 | 1 | 103 | 14 | 22 | 12 | 1 | 11 | 25 | 14 | 7 | 0 |
-| **Lead** | 6 | 1 | 105 | 0 | 25 | 14 | 1 | 3 | 27 | 14 | 7 | 0 |
-| **Pluck** | 3 | 3 | 95 | 0 | 15 | 7 | 1 | 0 | 19 | 10 | 7 | 9 |
+| **Bass** (play C1-C2) | 5 | 1 | 99 | 0 | 19 | 10 | 1 | 0 | 23 | 12 | 6 | 26 |
+| **Electric piano** | 0 | 14 | 77 | 0 | 16 | 8 | 1 | 0 | 22 | 12 | 8 | 25 |
+| **Bell** | 1 | 7 | 93 | 0 | 23 | 11 | 2 | 0 | 23 | 12 | 11 | 24 |
+| **Organ** | 0 | 2 | 87 | 0 | 31 | 15 | 1 | 3 | 31 | 15 | 3 | Off |
+| **Pad, strings** | 4 | 1 | 95 | 18 | 26 | 13 | 1 | 19 | 27 | 14 | 10 | Off |
+| **Brass** | 5 | 1 | 103 | 14 | 22 | 12 | 1 | 11 | 25 | 14 | 7 | Off |
+| **Lead** | 6 | 1 | 105 | 0 | 25 | 14 | 1 | 3 | 27 | 14 | 7 | Off |
+| **Pluck** | 3 | 3 | 95 | 0 | 15 | 7 | 1 | 0 | 19 | 10 | 7 | 22 |
 
 What makes each one work:
 
@@ -124,7 +132,11 @@ In MASTER, open **Edit**:
 
 - **Crushed attack**: Crush Rate 5 kHz, Mix 100 %, then in the mix envelope Env Amt 100 %, Decay 250 ms, Sustain 0. Each key starts gritty and clears.
 - **Slow rust**: Crush Rate 7 kHz, Mix 80 %, Env Amt 100 %, Attack 2500 ms, Sustain 100 %, **Smooth** on. Held notes decay into aliasing.
-- **Crush sweep**: LFO 2 with Target Crush Rate, Rate 0.5 Hz, Amount 60 %. Add LFO 3 on Bits with Shape Random for a broken sampler.
+- **Crush sweep**: LFO 2 with Target Crush Rate, Rate 0.5 Hz, Amount 60 %. Add LFO 3 on Bits with Shape Random S&H for a broken sampler.
+- **Vibrato that fades in**: LFO 2 with Module Pitch, Shape Sine, Rate 5.5 Hz, Amount 20 %, Delay 300 ms, Attack 500 ms.
+- **Random harmonics** (PSR YM3806): LFO 2 with Module Operator, a modulator, Target Multiple, Shape Random S&H, Rate 8 Hz.
+- **Every note a different length** (PSR YM3806): LFO 2 with Module Operator, a carrier, Target Decay, Shape Random S&H, Rate 8 Hz, Amount 40 %.
+- **Moving tone**: LFO 3 with Module Operator, a modulator, Target Level, Rate 0.3 Hz, Amount 20 %.
 - **Breathing aliasing**: Chip Clock 25 %, Mix 100 %, then LFO 2 with Target Mix, Rate 0.3 Hz, Amount 100 %. The clean sound turns into the aliased one and back.
 - **By hand**: leave Env Amt at 0 and automate **Crush Mix** in your DAW. Turn **Smooth** on if you don't want to hear the steps.
 

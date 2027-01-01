@@ -134,6 +134,17 @@ FreqWord frequencyWord (double fnum, int maximum)
     while (fnum > maximum) fnum *= 0.5;                         // beyond the chip's range (low chip clocks): fold down an octave
     return { block, std::max (0, (int) std::lround (fnum)) };
 }
+int moved (int value, float by, int lowest, int highest) { return std::clamp ((int) std::lround ((float) value + by), lowest, highest); }
+// Envelopes: up is longer or louder, so a lower number for the chip. An attack rate of 0 would never start, so only the knob can choose it.
+template <typename Op> void moveEnvelope (Op& o, int target, float change, int fastest)
+{
+    using L = ShapeParams::AliasLfo;
+    if (target == L::attackTime)        o.attack = moved (o.attack, (float) -fastest * change, std::min (1, o.attack), fastest);
+    else if (target == L::decayTime)    o.decay = moved (o.decay, (float) -fastest * change, 0, fastest);
+    else if (target == L::sustainLevel) o.sustainLevel = moved (o.sustainLevel, -15 * change, 0, 15);
+    else if (target == L::releaseTime)  o.release = moved (o.release, -15 * change, 0, 15);
+}
+uint32_t ratioFor (float semitones) { return semitones == 0 ? 0x10000u : (uint32_t) std::lround (65536.0 * std::exp2 ((double) semitones / 12.0)); }     // 16.16
 double hertz (float note) { return 440.0 * std::exp2 ((note - 69.0) / 12.0); }
 } // namespace
 
@@ -240,10 +251,26 @@ void OpllCore::reset()
     keyed.fill (false);
 }
 
+void OpllCore::modulate (Params& p, int op, int target, float change)
+{
+    using L = ShapeParams::AliasLfo;
+    auto& o = op == 0 ? p.patch.mod : p.patch.car;
+    if (target == L::multiple)     o.mult = moved (o.mult, 15 * change, 0, 15);
+    else if (target == L::opPitch) o.pitchMoved += change;
+    else if (target == L::level && op == 0) p.patch.modLevel = moved (p.patch.modLevel, 63 * change, 0, 63);
+    else if (target == L::level)   p.shape.levelLost = std::max (0.0f, p.shape.levelLost + 48.0f * change);     // the carrier has no level of its own, so its sound is turned down
+    else                           moveEnvelope (o, target, change, 15);
+}
+
 void OpllCore::setParams (const Params& p)
 {
     const auto registers = p.patch.toRegisters();
     for (int i = 0; i < 8; ++i) chip.set (i, registers[(size_t) i]);
+    for (int v = 0; v < numVoices; ++v)
+    {
+        chip.setRatio (2 * v, ratioFor ((float) p.patch.mod.pitch + p.patch.mod.pitchMoved));
+        chip.setRatio (2 * v + 1, ratioFor ((float) p.patch.car.pitch + p.patch.car.pitchMoved));
+    }
     if (sustain != p.sustain) { sustain = p.sustain; for (int v = 0; v < numVoices; ++v) writeKey (v); }
 }
 
@@ -286,6 +313,18 @@ void OpqCore::reset()
     velocity.fill (1.0f);
 }
 
+void OpqCore::modulate (Params& p, int op, int target, float change)
+{
+    using L = ShapeParams::AliasLfo;
+    auto& o = p.patch.ops[(size_t) std::clamp (op, 0, 3)];
+    if (target == L::multiple)     o.mult = moved (o.mult, 15 * change, 0, 15);
+    else if (target == L::opPitch) o.pitchMoved += change;
+    else if (target == L::level)   o.level = moved (o.level, 127 * change, 0, 127);
+    else if (target == L::detune)  o.detune = moved (o.detune, 62 * change, -31, 31);
+    else if (target == L::sustainFade) o.sustainRate = moved (o.sustainRate, -31 * change, 0, 31);
+    else                           moveEnvelope (o, target, change, 31);
+}
+
 void OpqCore::setParams (const Params& p)
 {
     params = p;
@@ -299,16 +338,15 @@ void OpqCore::writeVoice (int v)
     chip.set (0x10 + v, 0xc0 | (patch.feedback << 3) | patch.algorithm);
     chip.set (0x18 + v, (params.reverb ? 0x80 : 0) | (params.lfoPitch << 4) | params.lfoAmp);
 
-    static constexpr int carrierMasks[8] = { 0x8, 0x8, 0x8, 0x8, 0xa, 0xe, 0xe, 0xf };
     for (int i = 0; i < 4; ++i)
     {
         const auto& op = patch.ops[(size_t) i];
-        const bool carrier = (carrierMasks[patch.algorithm] >> i) & 1;
+        const bool carrier = (opqCarriers[patch.algorithm] >> i) & 1;
         const int softer = (int) std::lround ((1.0f - velocity[(size_t) v]) * (carrier ? 32.0f : 12.0f));     // 0.75 dB steps
         const int reg = i * 8 + v;
         chip.set (0x40 + reg, 0x20 + op.detune);
         chip.set (0x40 + reg, 0x80 | op.mult);
-        chip.setRatio (reg, op.pitch == 0 ? 0x10000u : (uint32_t) std::lround (65536.0 * std::exp2 (op.pitch / 12.0)));
+        chip.setRatio (reg, ratioFor ((float) op.pitch + op.pitchMoved));
         chip.set (0x60 + reg, std::min (127, op.level + softer));
         chip.set (0x80 + reg, (op.keyScaleRate << 6) | op.attack);
         chip.set (0xa0 + reg, (op.tremolo ? 0x80 : 0) | (op.wave << 6) | op.decay);

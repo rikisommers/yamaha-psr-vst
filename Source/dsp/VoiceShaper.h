@@ -44,22 +44,31 @@ struct ShapeParams
     float mixAttackMs = 1.0f, mixDecayMs = 300.0f, mixSustain = 0.0f, mixReleaseMs = 200.0f;
     bool mixSmooth = false;                     // off: mix moves in steps of one control block
     float bitsLost = 0.0f;                      // taken off crushBits by the LFOs below, in fractions too
-    // Two more LFOs, for the aliasing controls. They add between nothing and 'amount',
+    float pitchMoved = 0.0f, levelLost = 0.0f;  // and what they do to the pitch in semitones, and to the level in dB
+    // Two more LFOs. On the aliasing controls they add between nothing and 'amount',
     // except that for mix they work like its envelope: crushMix is always the most there can be, and 0 is none.
     // For the crusher's rate and bits a positive amount means more crushing, so a lower number; 1 is the whole range.
     struct AliasLfo
     {
         enum Target { none, mix, clock, leak, jitter, crushRate, crushBits };
-        int target = none, shape = triangle;
+        int target = none, shape = triangle;    // target: while module is aliasing
+        enum Module { aliasing, filter, pitch, oper };
+        enum OpTarget { multiple, opPitch, level, attackTime, decayTime, sustainLevel, releaseTime, detune, sustainFade };
+        int module = aliasing, filterTarget = 0, op = 0, opTarget = multiple;              // filterTarget: cutoff, resonance
         float rate = 1.0f, amount = 0.5f;
+        bool movesPitch() const { return module == pitch || (module == oper && opTarget == opPitch); }
+        float semitones() const { return 24.0f * amount * amount * amount; }               // fine at the low end, for vibrato
         bool sync = false;                      // on: every note restarts it
+        float delayMs = 0.0f, attackMs = 0.0f;  // stays at the knob's value, then fades in. Without sync, only from a note played in silence
+        bool reaches (int aliasingTarget) const { return module == aliasing && target == aliasingTarget; }
+        float fade (float ms) const { return ms < delayMs ? 0.0f : ms - delayMs >= attackMs ? 1.0f : (ms - delayMs) / attackMs; }
     };
     std::array<AliasLfo, 2> aliasLfos;
 
     // Hosts keep parameters as fractions of their range, so 100 % can come back as 99.99999.
     double clockRatio() const { return std::abs (chipClock - 100.0f) < 0.01f ? 1.0 : std::clamp (chipClock, 5.0f, 200.0f) * 0.01; }
     static float share (float amount, float wave) { return 1.0f - std::max (0.0f, amount) + amount * wave; }     // of crushMix; wave 0-1
-    bool moves (int target) const { return aliasLfos[0].target == target || aliasLfos[1].target == target; }
+    bool moves (int target) const { return aliasLfos[0].reaches (target) || aliasLfos[1].reaches (target); }
     // Mix blends towards the clean sound, and at another chip clock that takes a second chip. This says when to run it:
     // early, because it can't join a note halfway without a new attack.
     bool needsCleanChip() const { return clockRatio() != 1.0 || crushMix < 1.0f || mixEnv != 0.0f || moves (AliasLfo::clock) || moves (AliasLfo::mix); }
@@ -87,20 +96,45 @@ inline float lfoValue (int shape, float p, float held)          // -1 to 1
     }
 }
 
-// The aliasing LFOs, shared by all voices. Triangle and sine set out from the knob's own value.
+// LFO 2 and 3, shared by all voices. Triangle and sine set out from the knob's own value.
 class AliasModulation
 {
 public:
+    struct OpChange { int op = -1, target = 0; float change = 0.0f; };                  // op -1: none
+    std::array<OpChange, 2> ops {};                             // for the core to carry out, after apply()
     void reset() { *this = {}; }
-    void noteOn (const ShapeParams& p) { for (size_t i = 0; i < 2; ++i) if (p.aliasLfos[i].sync) phase[i] = 0.0f; }
-    ShapeParams apply (ShapeParams p, float ms)
+    void noteOn (const ShapeParams& p, bool fromSilence)
     {
-        const auto lfos = p.aliasLfos;
         for (size_t i = 0; i < 2; ++i)
         {
-            const auto& o = lfos[i];
+            const auto& o = p.aliasLfos[i];
+            if (o.sync) phase[i] = 0.0f;
+            if (o.sync || (fromSilence && o.delayMs + o.attackMs > 0.0f)) age[i] = cycles[i] = 0.0f;
+        }
+    }
+    struct Position { float ms = 0.0f, cycles = 0.0f, phase = 0.0f, held = 0.0f; };     // since it started; whole cycles since the delay
+    Position position (size_t i) const { return { age[i], cycles[i], phase[i], held[i] }; }
+    ShapeParams apply (ShapeParams p, float ms)
+    {
+        auto lfos = p.aliasLfos;
+        for (size_t i = 0; i < 2; ++i)
+        {
+            auto& o = lfos[i];
+            const bool waiting = age[i] < o.delayMs;
+            const float fade = o.fade (age[i]);
+            age[i] += ms;
+            ops[i].op = -1;
+            if (o.module != ShapeParams::AliasLfo::aliasing)
+            {
+                const float x = change (o, phase[i], held[i]) * fade;
+                if (o.module == ShapeParams::AliasLfo::pitch)    p.pitchMoved += x;
+                else if (o.module == ShapeParams::AliasLfo::oper) ops[i] = { o.op, o.opTarget, x };
+                else if (o.filterTarget == 0)                    p.cutoff = std::clamp (p.cutoff * std::exp2 (10.0f * x), 20.0f, 20000.0f);
+                else                                             p.resonance = std::clamp (p.resonance + x, 0.0f, 1.0f);
+            }
+            o.amount *= fade;
             const float add = offset (o, phase[i], held[i]);
-            switch (o.target)
+            switch (o.module == ShapeParams::AliasLfo::aliasing ? o.target : ShapeParams::AliasLfo::none)
             {
                 case ShapeParams::AliasLfo::mix:    p.crushMix *= 1.0f - std::max (0.0f, o.amount) + add; break;
                 case ShapeParams::AliasLfo::clock:  p.chipClock = std::clamp (p.chipClock + 100.0f * add, 5.0f, 200.0f); break;
@@ -110,14 +144,23 @@ public:
                 case ShapeParams::AliasLfo::crushBits:   p.bitsLost += 15.0f * add; break;
                 default: break;
             }
+            if (waiting && o.sync) continue;
             if ((phase[i] += o.rate * ms * 0.001f) >= 1.0f)
             {
+                if (! waiting) cycles[i] += std::floor (phase[i]);
                 phase[i] -= std::floor (phase[i]);
                 random = random * 1664525u + 1013904223u;
                 held[i] = (float) (random >> 16) / 32767.5f - 1.0f;
             }
         }
         return p;
+    }
+    // For everything but aliasing: semitones for a pitch, otherwise a share of the knob's range. Swings both ways by up to
+    // half of it, except for levels: those go down from the knob, by up to all of it, or up if the amount is negative.
+    static float change (const ShapeParams::AliasLfo& o, float phase, float held)
+    {
+        if (o.module == ShapeParams::AliasLfo::oper && o.opTarget == ShapeParams::AliasLfo::level) return offset (o, phase, held);
+        return (o.movesPitch() ? o.semitones() : 0.5f * o.amount) * lfoValue (o.shape, phase, held);
     }
     // From 0 to 'amount'.
     static float offset (const ShapeParams::AliasLfo& o, float phase, float held)
@@ -126,7 +169,7 @@ public:
         return o.amount * (0.5f + 0.5f * lfoValue (o.shape, at - std::floor (at), held));
     }
 private:
-    std::array<float, 2> phase {}, held {};
+    std::array<float, 2> phase {}, held {}, age {}, cycles {};
     uint32_t random = 0x7654321u;
 };
 
@@ -183,6 +226,7 @@ class VoiceShaper
 {
 public:
     static constexpr int controlBlock = 16;
+    enum Stage { idle, attack, decay, release };
 
     void prepare (double sampleRate)
     {
@@ -214,11 +258,11 @@ public:
         lastPitch = note;
         s.pitchEnv = 1.0f;
         s.stage = s.mixStage = attack;
-        s.age = 0.0f;
+        s.age = s.mixAge = 0.0f;
         if (p.lfoSync) s.lfoPhase = 0.0f;
     }
 
-    void noteOff (int v) { if (auto& s = voices[(size_t) v]; s.stage != idle) s.stage = s.mixStage = release; }
+    void noteOff (int v) { if (auto& s = voices[(size_t) v]; s.stage != idle && s.stage != release) { s.stage = s.mixStage = release; s.mixAge = 0.0f; } }
 
     // Advances modulation by one control block.
     void control (const ShapeParams& p)
@@ -229,6 +273,7 @@ public:
                     mixDecayStep = towards (p.mixDecayMs), mixReleaseStep = towards (p.mixReleaseMs);
 
         targetGain = std::pow (10.0f, p.level / 20.0f);
+        const float lost = p.levelLost > 0.0f ? std::pow (10.0f, -p.levelLost / 20.0f) : 1.0f;
         if (gain < 0.0f) gain = targetGain;
         drive = p.overflow == ShapeParams::none ? 1.0f : std::pow (10.0f, p.driveDb / 20.0f);
         crushStep = p.crushRate >= 49999.0f ? 2.0f : std::min (1.0f, p.crushRate / rate);
@@ -244,7 +289,10 @@ public:
             s.age += ms;
 
             advance (s.stage, s.env, ms / std::max (0.1f, p.attackMs), p.sustain, decayStep, releaseStep);
+            const auto before = s.mixStage;
+            s.mixAge += ms;
             advance (s.mixStage, s.mixEnv, ms / std::max (0.1f, p.mixAttackMs), p.mixSustain, mixDecayStep, mixReleaseStep);
+            if (s.mixStage != before) s.mixAge = 0.0f;
             s.mixTarget = std::clamp (p.crushMix * ShapeParams::share (p.mixEnv, s.mixEnv), 0.0f, 1.0f);
             if (! p.mixSmooth || s.mix < 0.0f) s.mix = s.mixTarget;
 
@@ -259,8 +307,8 @@ public:
             const float raw = lfoValue (p.lfoShape, s.lfoPhase, s.held), lfo = raw * fade;
 
             s.pitch = s.note + s.glide + (float) (12 * p.octave + p.semitone) + p.fine * 0.01f + bend * (float) p.bendRange
-                    + s.pitchEnv * p.pitchEnv + lfo * p.lfoPitch + raw * wheel * 0.5f;
-            s.ampTarget = 1.0f - fade * p.lfoAmp * (0.5f - 0.5f * raw);
+                    + s.pitchEnv * p.pitchEnv + lfo * p.lfoPitch + raw * wheel * 0.5f + p.pitchMoved;
+            s.ampTarget = (1.0f - fade * p.lfoAmp * (0.5f - 0.5f * raw)) * lost;
 
             const float octaves = p.filterEnv * s.env + p.keyTrack * (s.note - 60.0f) / 12.0f
                                 + p.filterVelocity * (s.velocity - 1.0f) + lfo * p.lfoFilter;
@@ -281,6 +329,8 @@ public:
     }
 
     float mix (int v) const { return std::max (0.0f, voices[(size_t) v].mixTarget); }
+    struct MixEnvelope { int stage = idle; float ms = 0.0f, level = 0.0f; };            // ms since the stage began
+    MixEnvelope mixEnvelope (int v) const { const auto& s = voices[(size_t) v]; return { s.mixStage, s.mixAge, s.mixEnv }; }
     float pitch (int v) const { return voices[(size_t) v].pitch; }      // MIDI note number, all modulation applied
 
     // 'dry' is what Mix at 0 gives, and 'wet' goes through the converter.
@@ -308,7 +358,6 @@ public:
     }
 
 private:
-    enum Stage { idle, attack, decay, release };
     static void advance (Stage& stage, float& env, float attackStep, float sustain, float decayStep, float releaseStep)
     {
         switch (stage)
@@ -324,7 +373,7 @@ private:
         float note = 60.0f, velocity = 1.0f, pitch = 60.0f, glide = 0.0f, pitchEnv = 0.0f, age = 0.0f, env = 0.0f;
         float lfoPhase = 0.0f, held = 0.0f, amp = 1.0f, ampTarget = 1.0f, g = -1.0f, gTarget = 0.1f;
         float a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f, pre1 = 0.0f, pre2 = 0.0f, crushed = 0.0f, left = 1.0f, right = 1.0f;
-        float mix = -1.0f, mixTarget = 1.0f, mixEnv = 0.0f;
+        float mix = -1.0f, mixTarget = 1.0f, mixEnv = 0.0f, mixAge = 0.0f;
         Stage stage = idle, mixStage = idle;
     };
 

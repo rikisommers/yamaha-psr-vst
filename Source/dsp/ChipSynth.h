@@ -2,6 +2,7 @@
 //
 // A Core supplies: numVoices, nativeRate, Params (with a ShapeParams 'shape'), and
 //   reset()  setClock (ratio)  setParams (Params)  tick (float* voices)
+//   static modulate (Params&, op, AliasLfo::OpTarget, change)  for LFO 2 and 3, as AliasModulation::change gives it
 //   keyOn (v, velocity)  keyOff (v)  setPitch (v, midiNote)
 #pragma once
 #include <atomic>
@@ -39,6 +40,15 @@ public:
 
     // Where the envelope and LFOs have taken an aliasing control, for the display. Any thread may ask.
     float live (int target) const { return moving[(size_t) target].load (std::memory_order_relaxed); }
+
+    // And how far the newest note's mix envelope, and the aliasing LFOs, have got.
+    using MixEnvelope = typename VoiceShaper<N>::MixEnvelope;
+    MixEnvelope liveMixEnvelope() const { return { (int) mixPosition[0].load (std::memory_order_relaxed), mixPosition[1].load (std::memory_order_relaxed), mixPosition[2].load (std::memory_order_relaxed) }; }
+    AliasModulation::Position liveLfo (size_t i) const
+    {
+        const auto& x = lfoPosition[i];
+        return { x[0].load (std::memory_order_relaxed), x[1].load (std::memory_order_relaxed), x[2].load (std::memory_order_relaxed), x[3].load (std::memory_order_relaxed) };
+    }
 
     void setParams (const Params& p) { params = p; untilControl = 0; }
 
@@ -86,7 +96,7 @@ private:
         core.keyOff (v);
         if (output.runsClean()) clean.keyOff (v);
         shaper.noteOn (v, (float) note, velocity, s);
-        modulation.noteOn (s);
+        modulation.noteOn (s, ! playing);
         used[(size_t) v] = true;
         newest = v;
         control();
@@ -104,13 +114,20 @@ private:
     void control()
     {
         untilControl = VoiceShaper<N>::controlBlock;
-        const auto s = modulation.apply (params.shape, 1000.0f * VoiceShaper<N>::controlBlock / (float) rate);
+        moved = params;
+        moved.shape = modulation.apply (params.shape, 1000.0f * VoiceShaper<N>::controlBlock / (float) rate);
+        for (auto& x : modulation.ops) if (x.op >= 0) Core::modulate (moved, x.op, x.target, x.change);
+        const auto& s = moved.shape;
         const bool start = output.configure (Core::nativeRate, rate, s);
         core.setClock (output.clockRatio (s));
-        core.setParams (params);
+        core.setParams (moved);
         shaper.control (s);
         const auto show = [this] (int target, float x) { moving[(size_t) target].store (x, std::memory_order_relaxed); };
         using L = ShapeParams::AliasLfo;
+        const auto store = [] (auto& to, std::initializer_list<float> from) { size_t i = 0; for (float x : from) to[i++].store (x, std::memory_order_relaxed); };
+        const auto e = shaper.mixEnvelope (newest);
+        store (mixPosition, { (float) e.stage, e.ms, e.level });
+        for (size_t i = 0; i < 2; ++i) { const auto o = modulation.position (i); store (lfoPosition[i], { o.ms, o.cycles, o.phase, o.held }); }
         show (L::mix, shaper.mix (newest));
         show (L::clock, s.chipClock);
         show (L::leak, s.leak);
@@ -123,7 +140,7 @@ private:
         // The same notes on a chip with nothing wrong with it, for Mix to blend towards.
         if (! output.runsClean()) return;
         if (start) { clean.reset(); clean.setClock (1.0); }
-        clean.setParams (params);
+        clean.setParams (moved);
         for (int v = 0; v < N; ++v)
         {
             if (used[(size_t) v]) clean.setPitch (v, shaper.pitch (v));
@@ -132,13 +149,15 @@ private:
     }
 
     Core core, clean;
-    Params params;
+    Params params, moved;                                       // moved: with LFO 2 and 3 at work
     VoiceAllocator<N> voices;
     VoiceShaper<N> shaper;
     ChipOutput<N> output;
     AliasModulation modulation;
     std::array<bool, N> used {};
     std::array<std::atomic<float>, 7> moving {};                // by AliasLfo::Target
+    std::array<std::atomic<float>, 3> mixPosition {};
+    std::array<std::array<std::atomic<float>, 4>, 2> lfoPosition {};
     int newest = 0;                                             // voice
     double rate = 48000.0;
     int untilControl = 0;

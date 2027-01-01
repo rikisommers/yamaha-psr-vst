@@ -1,6 +1,6 @@
 # Third-party code
 
-- **ymfm** (`Source/dsp/ymfm/`, subset of commit 9e5e642; unmodified except `ymfm_opq.h/.cpp`, where changes marked "PSR extension" add a frequency scale per operator): BSD 3-Clause, Copyright (c) 2021 Aaron Giles. Full text in `Source/dsp/ymfm/LICENSE`.
+- **ymfm** (`Source/dsp/ymfm/`, subset of commit 9e5e642; unmodified except `ymfm_opq.h/.cpp` and `ymfm_opl.h/.cpp`, where changes marked "PSR extension" add a frequency scale per operator): BSD 3-Clause, Copyright (c) 2021 Aaron Giles. Full text in `Source/dsp/ymfm/LICENSE`.
 - **JUCE 9.0.7** (fetched into `external/` or the build folder): AGPLv3 or commercial JUCE licence. Distributing the plugin means complying with one of them. The engine in `Source/dsp` does not use JUCE.
 - **DSGemuEngine** (`Source/dsp/Ym2163.h` is a C++ port of parts of its core), https://github.com/madscient/DSGemuEngine:
 

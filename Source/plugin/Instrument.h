@@ -29,11 +29,13 @@ struct Sound { juce::String category, name; std::vector<float> values; };       
 
 // What a panel's graph shows. 'amount' below 0 turns the shape upside down; at 0 it has no effect, and is dimmed.
 // 'why' is what to do about that, in a few words.
-struct EnvelopeView { psr::EnvelopeCurve curve; float amount = 1.0f; juce::String why {}; };
+// 'dot' is where it is now, if the engine says.
+struct EnvelopeView { psr::EnvelopeCurve curve; float amount = 1.0f; juce::String why {}; std::optional<psr::EnvelopeCurve::Point> dot {}; juce::String note {}; };     // note: a few words on what it reaches
 using ValueOf = std::function<float (const juce::String& id)>;
 using EnvelopeGraph = std::function<EnvelopeView (const ValueOf&)>;
 
-struct PanelSpec { juce::String title; juce::Colour colour; juce::StringArray ids; int engine = -1; EnvelopeGraph graph {}; };     // engine: only shown while the pad uses it
+struct PanelSpec { juce::String title; juce::Colour colour; juce::StringArray ids; int engine = -1; EnvelopeGraph graph {};      // engine: only shown while the pad uses it
+                   std::function<bool (const juce::String& id, const ValueOf&)> shows {}; };                   // for controls that depend on another one
 using RowSpec = std::vector<PanelSpec>;
 
 // One column per drum, pad, operator or section: its main controls in a stack, any trigger pads,
@@ -45,6 +47,9 @@ struct ColumnSpec
     juce::StringArray main;
     std::vector<RowSpec> advanced;
     std::vector<std::pair<juce::String, int>> pads {};
+    enum Role { modulator, carrier, mainCarrier };
+    bool diagram = false;                                       // draw the algorithm under the controls
+    std::function<Role (const ValueOf&)> role {};               // for an FM operator whose part depends on the algorithm
 };
 
 class Instrument
@@ -58,7 +63,8 @@ public:
     virtual void midi (juce::uint8, juce::uint8, juce::uint8) = 0;
     virtual void render (float* left, float* right, int numSamples) = 0;
 
-    // Where an aliasing control is now if an envelope or LFO is moving it. Safe from the message thread.
+    // Where a control is now if an envelope or LFO is moving it; and whether one ever could. Safe from the message thread.
+    virtual bool canMove (const juce::String&) const { return false; }
     virtual std::optional<float> live (const juce::String&, const ValueOf&) const { return {}; }
 
     juce::String name, subtitle;

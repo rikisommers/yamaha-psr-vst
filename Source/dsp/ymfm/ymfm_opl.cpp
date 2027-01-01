@@ -444,6 +444,8 @@ opll_registers::opll_registers() :
 	m_noise_lfsr(1),
 	m_lfo_am(0)
 {
+	std::fill_n(&m_op_ratio[0], OPERATORS, 0x10000);
+
 	// create the waveforms
 	for (uint32_t index = 0; index < WAVEFORM_LENGTH; index++)
 		m_waveform[0][index] = abs_sin_attenuation(index) | (bitfield(index, 9) << 15);
@@ -467,6 +469,7 @@ opll_registers::opll_registers() :
 void opll_registers::reset()
 {
 	std::fill_n(&m_regdata[0], REGISTERS, 0);
+	std::fill_n(&m_op_ratio[0], OPERATORS, 0x10000);
 }
 
 
@@ -696,7 +699,10 @@ uint32_t opll_registers::compute_phase_step(uint32_t choffs, uint32_t opoffs, op
 {
 	// phase step computation is the same as OPL but the block_freq has one
 	// more bit, which we shift in
-	return opl_compute_phase_step(cache.block_freq << 1, cache.multiple, op_lfo_pm_enable(opoffs) ? lfo_raw_pm : 0);
+	uint32_t phase_step = opl_compute_phase_step(cache.block_freq << 1, cache.multiple, op_lfo_pm_enable(opoffs) ? lfo_raw_pm : 0);
+
+	// PSR extension: then the per-operator scale, which changes nothing at 0x10000
+	return uint32_t((uint64_t(phase_step) * m_op_ratio[opoffs]) >> 16);
 }
 
 

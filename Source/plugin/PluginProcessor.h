@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "Instrument.h"
+#include "Scope.h"
 #include <optional>
 
 class PsrProcessor : public juce::AudioProcessor
@@ -70,6 +71,7 @@ public:
     const std::unique_ptr<Instrument> instrument;
     juce::AudioProcessorValueTreeState state;
     juce::MidiKeyboardState keyboard;
+    OutputTap output;
 
 private:
     static juce::Identifier soundProperty (int pad) { return "sound" + juce::String (pad + 1); }

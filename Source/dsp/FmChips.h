@@ -21,6 +21,7 @@ public:
     OpllChip() : ymfm::ym2413 (static_cast<ymfm::ymfm_interface&> (*this)) { clear(); }
     void clear();
     void set (int reg, int value);                              // skips writes that change nothing
+    void setRatio (int op, uint32_t ratio) { if (m_fm.regs().op_ratio ((uint32_t) op) != ratio) { m_fm.regs().set_op_ratio ((uint32_t) op, ratio); m_fm.invalidate_caches(); } }
     void clock() { m_fm.clock (fm_engine::ALL_CHANNELS); }
     float channel (int index);                                  // melody full scale = 1
     void rhythm (float* out);                                   // adds kick, snare, hat, tom, cymbal: channels 6-8 taken apart
@@ -58,6 +59,8 @@ struct OpllOperator
 {
     int mult = 1, attack = 15, decay = 4, sustainLevel = 4, release = 6, keyScaleLevel = 0;
     bool held = true, keyScaleRate = false, tremolo = false, vibrato = false, halfSine = false;
+    int pitch = 0;                                              // semitones: an extra, not one of the chip's registers
+    float pitchMoved = 0.0f;                                    // and what an LFO adds
 };
 
 struct OpllPatch
@@ -77,11 +80,13 @@ class OpllCore
 public:
     static constexpr int numVoices = 9;
     static constexpr double nativeRate = OpllChip::nativeRate;
+    static constexpr int numOps = 2;                            // modulator, carrier
     struct Params { OpllPatch patch; bool sustain = false; ShapeParams shape; };
 
     void reset();
     void setClock (double ratio) { clock = ratio; }
     void setParams (const Params&);
+    static void modulate (Params&, int op, int target, float change);
     void keyOn (int v, float velocity);
     void keyOff (int v);
     void setPitch (int v, float note);
@@ -104,6 +109,7 @@ struct OpqOperator
     int attack = 31, decay = 8, sustainRate = 0, sustainLevel = 2, release = 7, keyScaleRate = 0, wave = 0;
     bool tremolo = false;
     int pitch = 0;                                              // semitones: an extra, the chip only tunes operators in pairs
+    float pitchMoved = 0.0f;                                    // and what an LFO adds
 };
 
 struct OpqPatch
@@ -111,6 +117,11 @@ struct OpqPatch
     int algorithm = 4, feedback = 3;
     std::array<OpqOperator, 4> ops {};
 };
+
+inline constexpr int opqCarriers[8] = { 0x8, 0x8, 0x8, 0x8, 0xa, 0xe, 0xe, 0xf };    // by algorithm: the operators that are heard, bit 0 = operator 1
+// By algorithm, which operators modulate which: bits 0-3 are those feeding operator 1, 4-7 operator 2 and so on.
+inline constexpr int opqRoutes[8] = { 0x4210, 0x4300, 0x5200, 0x6010, 0x4010, 0x1110, 0x0010, 0x0000 };
+inline constexpr bool opqFeeds (int algorithm, int from, int to) { return (opqRoutes[algorithm] >> (4 * to + from) & 1) != 0; }
 
 struct NamedOpqPatch { const char* name; OpqPatch patch; float trim = 0.0f; };     // trim: dB, to sit level with the others
 extern const std::array<NamedOpqPatch, 12> opqPresets;
@@ -133,6 +144,7 @@ public:
     void reset();
     void setClock (double ratio) { clock = ratio; }
     void setParams (const Params&);
+    static void modulate (Params&, int op, int target, float change);
     void keyOn (int v, float velocity);
     void keyOff (int v);
     void setPitch (int v, float note);

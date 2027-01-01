@@ -406,6 +406,11 @@ public:
 	// compute the phase step, given a PM value
 	uint32_t compute_phase_step(uint32_t choffs, uint32_t opoffs, opdata_cache const &cache, int32_t lfo_raw_pm);
 
+	// PSR extension, not on the chip: scale one operator's frequency (16.16, 0x10000 = unchanged);
+	// callers must invalidate the engine's caches afterwards
+	void set_op_ratio(uint32_t opoffs, uint32_t ratio) { m_op_ratio[opoffs] = ratio; }
+	uint32_t op_ratio(uint32_t opoffs) const         { return m_op_ratio[opoffs]; }
+
 	// log a key-on event
 	std::string log_keyon(uint32_t choffs, uint32_t opoffs);
 
@@ -491,6 +496,7 @@ private:
 	uint8_t const *m_chinst[CHANNELS];    // pointer to instrument data for each channel
 	uint8_t const *m_opinst[OPERATORS];   // pointer to instrument data for each operator
 	uint8_t m_regdata[REGISTERS];         // register data
+	uint32_t m_op_ratio[OPERATORS];       // PSR extension: per-operator frequency scale
 	uint8_t m_instdata[INSTDATA_SIZE];    // instrument data
 	uint16_t m_waveform[WAVEFORMS][WAVEFORM_LENGTH]; // waveforms
 };

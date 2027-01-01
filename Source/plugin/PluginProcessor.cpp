@@ -7,7 +7,7 @@ struct ReversedParameter : juce::AudioParameterFloat
     ReversedParameter (const juce::ParameterID& id, const ParamDef& d)
         : AudioParameterFloat (id, d.name, rangeOf (d), d.initial, juce::AudioParameterFloatAttributes()
               .withStringFromValueFunction ([d] (float v, int) { return d.text (v); })
-              .withValueFromStringFunction ([d] (const juce::String& t) { return d.min + d.max - t.getFloatValue(); })),
+              .withValueFromStringFunction ([d] (const juce::String& t) { return t.trim().equalsIgnoreCase ("off") ? d.min : d.min + d.max - t.getFloatValue(); })),
           steps ((int) (d.max - d.min) + 1) {}
     int getNumSteps() const override { return steps; }
 
@@ -93,6 +93,7 @@ void PsrProcessor::prepareToPlay (double sampleRate, int)
 {
     pullParameters();
     instrument->prepare (sampleRate);
+    output.rate = sampleRate;
 }
 
 bool PsrProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -119,6 +120,7 @@ void PsrProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuf
             instrument->midi (event.data[0], event.data[1], event.numBytes > 2 ? event.data[2] : (juce::uint8) 0);
     }
     instrument->render (left + position, right + position, total - position);
+    output.push (left, right, total);
 }
 
 std::vector<float> PsrProcessor::currentValues() const

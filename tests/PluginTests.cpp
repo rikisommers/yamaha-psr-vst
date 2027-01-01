@@ -84,6 +84,72 @@ static void test (InstrumentId id, const juce::File& output)
                 }
     }
 
+    // The output display sees what the host gets.
+    {
+        PsrProcessor fresh (id);
+        fresh.prepareToPlay (48000, 512);
+        juce::AudioBuffer<float> block (2, 512);
+        auto midi = notes (true);
+        for (int i = 0; i < 12; ++i) { fresh.processBlock (block, midi); midi.clear(); }
+        std::vector<float> seen ((size_t) OutputAnalysis::length);
+        fresh.output.latest (seen.data(), OutputAnalysis::length);
+        bool same = true;
+        for (int i = 0; i < 512; ++i) same = same && seen[seen.size() - 512 + (size_t) i] == 0.5f * (block.getSample (0, i) + block.getSample (1, i));
+        OutputAnalysis a, tone;
+        a.update (seen.data(), 48000);
+        for (size_t i = 0; i < seen.size(); ++i) seen[i] = 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * 1000.0 * (double) i / 48000.0);
+        tone.update (seen.data(), 48000);
+        const auto top = std::max_element (tone.spectrum.begin(), tone.spectrum.end());
+        const float hz = OutputAnalysis::hertz ((float) (top - tone.spectrum.begin()));
+        check (same && a.peak > 0.01f && std::abs (hz / 1000.0f - 1.0f) < 0.05f && std::abs (*top + 6.0f) < 1.5f && std::abs (tone.wave.front()) < 0.07f,
+               "the output display shows the output; a 1 kHz tone at -6 dB reads " + juce::String (juce::roundToInt (hz)) + " Hz, " + juce::String (*top, 1) + " dB");
+    }
+
+    if (instrument.columns.front().role)                        // which operators are marked as carriers
+    {
+        const auto roles = [&] (float algorithm, float level2)
+        {
+            juce::String s;
+            for (auto& c : instrument.columns) if (c.role) s << (int) c.role ([&] (const juce::String& param) { return param == "algorithm" ? algorithm : param == "op2Level" ? level2 : 20.0f; });
+            return s;
+        };
+        check (roles (0, 0) == "0002" && roles (4, 20) == "0102" && roles (4, 5) == "0201" && roles (5, 30) == "0112" && roles (7, 20) == "1112", "carriers are marked by algorithm, the loudest as the main one");
+    }
+
+    // The dots on the graphs: on the line, moving along it, and for the envelope gone when it is over.
+    for (const juce::String first : { "mixEnv", "lfo2Target" }) if (instrument.indexOf (first) >= 0)
+    {
+        PsrProcessor fresh (id);
+        fresh.prepareToPlay (48000, 512);
+        const auto read = [&] (const juce::String& param) { return fresh.state.getRawParameterValue (param)->load(); };
+        const std::pair<const char*, float> settings[] = { { "crushRate", 20000 }, { "mixEnv", 1 }, { "mixAttack", 300 }, { "mixDecay", 400 }, { "mixSustain", 0.4f }, { "mixRelease", 300 },
+                                                           { "lfo2Target", 5 }, { "lfo2Rate", 1 }, { "lfo2Amount", 0.5f }, { "lfo2Delay", 400 }, { "lfo2Attack", 600 }, { "lfo2Sync", 1 } };
+        for (auto& [param, v] : settings) if (auto* x = fresh.state.getParameter (param)) x->setValueNotifyingHost (x->convertTo0to1 (v));
+        for (auto& column : fresh.instrument->columns) for (auto& row : column.advanced) for (auto& panel : row)
+            if (panel.ids[0] == first)
+            {
+                juce::AudioBuffer<float> block (2, 512);
+                const bool lfo = first != "mixEnv";
+                bool before = panel.graph (read).dot.has_value(), on = true, forwards = true, after = false;
+                float last = 0, off = 0, start = 1, farthest = 0;
+                for (int i = 0; i < 700; ++i)                   // 7.5 s, the key let go at 3.2 s
+                {
+                    auto midi = i == 0 ? notes (true) : i == 300 ? notes (false) : juce::MidiBuffer();
+                    fresh.processBlock (block, midi);
+                    const auto view = panel.graph (read);
+                    after = view.dot.has_value();
+                    if (! after) { on = on && i > 300; continue; }
+                    if (i == 0) start = view.dot->seconds;
+                    if (view.dot->seconds < last) forwards = forwards && lfo && last > 3.9f && view.dot->seconds >= 1.0f - 0.01f;
+                    last = view.dot->seconds;
+                    farthest = juce::jmax (farthest, last);
+                    off = juce::jmax (off, std::abs (view.dot->level - view.curve.at (last)));
+                }
+                check ((lfo || ! before) && on && forwards && after == lfo && start < 0.02f && off < 0.03f && farthest > 0.9f * (lfo ? 4.0f : panel.graph (read).curve.end()),
+                       panel.title + ": the dot starts at " + juce::String (start, 3) + " s, reaches " + juce::String (farthest, 2) + " s and stays within " + juce::String (off, 3) + " of the line");
+            }
+    }
+
     // Each LFO on each target, set the way a host does it: the sound changes, and the target's knob is told where it is.
     if (instrument.indexOf ("lfo2Target") >= 0)
     {
@@ -130,6 +196,42 @@ static void test (InstrumentId id, const juce::File& output)
             }
             check (all, lfo + " moves and changes the sound of:" + report);
         }
+    }
+
+    // And the same for every target outside the aliasing section: what the knob's dot and the graph say.
+    if (const int module = instrument.indexOf ("lfo2Module"); module >= 0)
+    {
+        juce::StringArray seen;
+        bool all = true;
+        const auto count = [&] (const char* param) { const int i = instrument.indexOf (param); return i < 0 ? 1 : instrument.params[(size_t) i].choices.size(); };
+        for (int m = 1; m < count ("lfo2Module"); ++m)
+            for (int op = 0; op < (m == 3 ? count ("lfo2Op") : 1); ++op)
+                for (int t = 0; t < (m == 1 ? count ("lfo2FilterTarget") : m == 3 ? count ("lfo2OpTarget") : 1); ++t)
+                {
+                    PsrProcessor fresh (id);
+                    fresh.prepareToPlay (48000, 512);
+                    const auto read = [&] (const juce::String& param) { return fresh.state.getRawParameterValue (param)->load(); };
+                    const std::pair<const char*, float> settings[] = { { "filterType", 1 }, { "cutoff", 1000 }, { "lfo2Module", (float) m }, { "lfo2Op", (float) op }, { m == 1 ? "lfo2FilterTarget" : "lfo2OpTarget", (float) t }, { "lfo2Rate", 4 }, { "lfo2Amount", 0.5f } };
+                    for (auto& [param, v] : settings) if (auto* x = fresh.state.getParameter (param)) x->setValueNotifyingHost (x->convertTo0to1 (v));
+                    std::map<juce::String, std::pair<float, float>> dots;
+                    float low = 9, high = -9;
+                    juce::String note;
+                    juce::AudioBuffer<float> block (2, 512);
+                    for (int i = 0; i < 50; ++i)
+                    {
+                        auto midi = i == 0 ? notes (true) : juce::MidiBuffer();
+                        fresh.processBlock (block, midi);
+                        for (auto& d : fresh.instrument->params) if (fresh.instrument->canMove (d.id)) if (const auto at = fresh.instrument->live (d.id, read))
+                        { auto& range = dots.try_emplace (d.id, *at, *at).first->second; range.first = juce::jmin (range.first, *at); range.second = juce::jmax (range.second, *at); }
+                        for (auto& row : fresh.instrument->columns.back().advanced) for (auto& panel : row) if (panel.ids.contains ("lfo2Rate"))
+                        { const auto view = panel.graph (read); all = all && view.why.isEmpty() && view.dot; low = juce::jmin (low, view.dot->level); high = juce::jmax (high, view.dot->level); note = view.note; }
+                    }
+                    const bool knobless = m == 2 || (instrument.indexOf ("carMult") >= 0 && op == 1 && t == 2);
+                    all = all && high - low > 0.1f && note.isNotEmpty() && dots.size() == (knobless ? 0u : 1u);
+                    for (auto& [param, range] : dots) { all = all && range.second > range.first; note = param + " " + note; }
+                    seen.add (note);
+                }
+        check (all, "LFO 2 outside the aliasing section: " + seen.joinIntoString ("; "));
     }
 
     bool complete = true;
@@ -230,13 +332,51 @@ static void test (InstrumentId id, const juce::File& output)
     bool upright = true;
     for (auto& d : instrument.params)
     {
-        if (d.kind != ParamDef::integer || ! juce::StringArray { "Attack", "Decay", "Sustain", "Release", "Level", "Mod Level" }.contains (d.label)) continue;
+        if (d.kind != ParamDef::integer || ! juce::StringArray { "Attack", "Decay", "Sustain", "Release", "Sus Fade", "Level", "Mod Level" }.contains (d.label)) continue;
         auto* x = p.state.getParameter (d.id);
         const auto low = x->getText (0.0f, 0), high = x->getText (1.0f, 0);
-        upright = upright && x->convertFrom0to1 (0.0f) == d.max && x->convertFrom0to1 (1.0f) == d.min && low.getIntValue() < high.getIntValue()
+        upright = upright && x->convertFrom0to1 (0.0f) == d.max && x->convertFrom0to1 (1.0f) == d.min && (low.getIntValue() < high.getIntValue() || high == "Off")
                && std::abs (x->getValueForText (high) - 1.0f) < 1e-4f && std::abs (x->getValueForText (low)) < 1e-4f;
     }
     check (upright, "envelope and level controls read upwards");
+
+    // And to the ear: each operator alone, its knobs turned from a quarter to three quarters.
+    if (instrument.indexOf ("op1Mult") >= 0 || instrument.indexOf ("carMult") >= 0)
+    {
+        const bool four = instrument.indexOf ("op1Mult") >= 0;
+        juce::String heard;
+        bool right = true;
+        for (const juce::String op : four ? juce::StringArray { "op1", "op2", "op3", "op4" } : juce::StringArray { "car" })
+            for (const juce::String knob : { "Attack", "Decay", "Sustain", "Fade", "Release", "Level" })
+            {
+                if (instrument.indexOf (op + knob) < 0) continue;
+                const auto energy = [&] (float turned)          // in the part of the note that the knob is about
+                {
+                    PsrProcessor fresh (id);
+                    fresh.prepareToPlay (48000, 512);
+                    const auto turn = [&] (const juce::String& param, float to) { if (auto* x = fresh.state.getParameter (param)) x->setValueNotifyingHost (to); };
+                    const auto put = [&] (const juce::String& param, float v) { if (auto* x = fresh.state.getParameter (param)) x->setValueNotifyingHost (x->convertTo0to1 (v)); };
+                    put ("algorithm", 7); put ("feedback", 0); turn ("modLevel", 0);
+                    for (const char* other : { "op1", "op2", "op3", "op4" }) if (op != other) turn (juce::String (other) + "Level", 0);
+                    turn (op + "Level", 0.9f); turn (op + "Attack", 0); turn (op + "Release", 0.2f);
+                    turn (op + "Decay", knob == "Sustain" || knob == "Fade" ? 0.1f : 0.5f); turn (op + "Sustain", knob == "Decay" ? 0.2f : 0.9f); turn (op + "Fade", 1);
+                    turn (op + knob, turned);
+                    juce::AudioBuffer<float> block (2, 512);
+                    double sum = 0;
+                    for (int i = 0; i < 90; ++i)                // the key goes up after 0.64 s
+                    {
+                        auto midi = i == 0 ? notes (true) : i == 60 ? notes (false) : juce::MidiBuffer();
+                        fresh.processBlock (block, midi);
+                        if (knob == "Attack" ? i < 8 : knob == "Release" ? i > 62 : i < 60) sum += juce::square (block.getRMSLevel (0, 0, 512));
+                    }
+                    return 10 * std::log10 (sum + 1e-12);
+                };
+                const double change = energy (0.75f) - energy (0.25f);
+                heard << " " << op << knob << " " << (change > 0 ? "+" : "") << juce::String (change, 1);
+                right = right && (knob == "Attack" ? change < -0.5 : change > 0.5);
+            }
+        check (right, "turned up, attacks are slower and everything else longer or louder (dB):" + heard);
+    }
     if (id == InstrumentId::fmDrums)
     {
         const auto energy = [&] (float decay, float release)
@@ -483,13 +623,43 @@ static void test (InstrumentId id, const juce::File& output)
         if (instrument.pads == 0 || i < 3 || (int) i >= instrument.pads) snapshot ("-edit-" + column.title.replaceCharacter (' ', '-'));
         if (output.isDirectory() && column.title == "MASTER")   // and with the LFOs at work
         {
-            const std::pair<const char*, float> busy[] = { { "lfo2Target", 5 }, { "lfo2Rate", 0.5f }, { "lfo2Amount", 0.8f }, { "lfo3Target", 6 }, { "lfo3Rate", 5 }, { "lfo3Shape", 5 }, { "lfo3Amount", 0.6f } };
+            const std::pair<const char*, float> busy[] = { { "lfo2Target", 5 }, { "lfo2Rate", 0.5f }, { "lfo2Amount", 0.8f }, { "lfo2Delay", 500 }, { "lfo2Attack", 1000 }, { "mixEnv", 1 }, { "mixSustain", 0.5f }, { "lfo3Target", 6 }, { "lfo3Rate", 5 }, { "lfo3Shape", 5 }, { "lfo3Amount", 0.6f } };
             std::vector<float> before;
-            for (auto& [param, v] : busy) { before.push_back (p.state.getRawParameterValue (param)->load()); set (param, v); }
+            for (auto& [param, v] : busy) { if (instrument.indexOf (param) < 0) { before.push_back (0); continue; } before.push_back (p.state.getRawParameterValue (param)->load()); set (param, v); }
             run (notes (true), 40);
             for (int click = 0; click < 2; ++click) find (*editor, "Edit MASTER")->onClick();
+            run (notes (true), 2);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);                     // for the output display
             snapshot ("-lfos");
-            for (size_t n = 0; n < before.size(); ++n) set (busy[n].first, before[n]);
+            if (instrument.indexOf ("lfo2Op") >= 0)             // and on an operator and the pitch
+            {
+                const std::pair<const char*, float> other[] = { { "lfo2Module", 3 }, { "lfo2Op", 1 }, { "lfo2OpTarget", 0 }, { "lfo3Module", 2 }, { "lfo3Shape", 1 }, { "lfo3Amount", 0.2f } };
+                for (auto& [param, v] : other) set (param, v);
+                run (notes (true), 2);
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+                snapshot ("-modules");
+                for (auto& [param, v] : other) set (param, instrument.params[(size_t) instrument.indexOf (param)].initial);
+            }
+            if (instrument.indexOf ("algorithm") >= 0)          // every algorithm's diagram, in one picture
+            {
+                juce::Image sheet (juce::Image::RGB, 8 * 260, 260, true);
+                juce::Graphics g (sheet);
+                const float was = p.state.getRawParameterValue ("algorithm")->load();
+                for (int a = 0; a < 8; ++a)
+                {
+                    set ("algorithm", (float) a);
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+                    std::function<juce::Component* (juce::Component&)> search = [&] (juce::Component& c) -> juce::Component*
+                    { if (c.getTitle() == "Algorithm diagram") return &c; for (auto* child : c.getChildren()) if (auto* hit = search (*child)) return hit; return nullptr; };
+                    if (auto* diagram = search (*editor)) g.drawImageAt (diagram->createComponentSnapshot (diagram->getLocalBounds(), true, 2.4f), a * 260, 0);
+                }
+                set ("algorithm", was);
+                const auto png = output.getChildFile ("PSR-YM3806-algorithms.png");
+                png.deleteFile();
+                juce::FileOutputStream stream (png);
+                juce::PNGImageFormat().writeImageToStream (sheet, stream);
+            }
+            for (size_t n = 0; n < before.size(); ++n) if (instrument.indexOf (busy[n].first) >= 0) set (busy[n].first, before[n]);
         }
     }
     check (graphsOk && graphs > 0, juce::String (graphs) + " envelope graphs are shown");

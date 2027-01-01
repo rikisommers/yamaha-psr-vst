@@ -52,6 +52,7 @@ private:
     PsrProcessor& psr;
     PanelLook look;
     Content content;                            // laid out at a fixed size, scaled to the window
+    std::unique_ptr<juce::Component> scope;     // the output display
     std::unique_ptr<juce::Component> key;       // row names, where the columns share them
     juce::OwnedArray<juce::Component> columns, panels;
     const int contentWidth;
